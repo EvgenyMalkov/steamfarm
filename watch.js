@@ -34,6 +34,7 @@ const DEFAULTS = {
   storeCountry: 'ru',         // в чьих ценах смотреть магазин Steam (регион аккаунтов): ru, us, kz, tr…
   ownedAppids: [357070],      // игры, которые уже есть и выбиты на аккаунтах (357070 — UBERMOSH); в расчёт не идут
   watchPackages: [95016, 96994, 66335, 82862, 76949],   // наборы Steam, которые проверяются всегда (95016 — UBERMOSH Collection, 96994 — NUKGAMES PACK)
+  priceCacheHours: 5,          // сколько часов верить запомненной цене игры; меньше интервала сбора — значит, каждый сбор цены перечитываются
   packageChecksPerRun: 250,    // у скольких лучших игр за проход искать наборы (пакеты) с ними
   marketChecksPerRun: 60,     // сколько игр проверять на площадке за проход
   runEveryHours: 6,
@@ -456,6 +457,55 @@ async function loadSteamFx(st, keyRub) {
   mark('Курсы валют Steam', ok > 0, ok ? regions.filter((r) => st.steamFx[r.cur]).map((r) => `1 ${r.cur} = ${+(st.steamFx[r.cur].rub).toPrecision(4)} ₽`).join(', ') : 'площадка не ответила — остаются курсы Банка России');
   return st.steamFx;
 }
+/**
+ * Когда кончается скидка: IStoreBrowseService/GetItems отдаёт по пакету дату конца акции. Ответ разбираем осторожно:
+ * интерфейс не описан официально, и любое несовпадение просто оставляет дату пустой.
+ */
+async function loadOfferEnds(st, packs) {
+  st.ends = st.ends || {};
+  const ids = packs.filter((p) => p.disc > 0 && !(st.ends[p.id] && now() - st.ends[p.id].at < 6 * 3600e3)).map((p) => p.id).slice(0, 100);
+  let ok = 0;
+  for (let i = 0; i < ids.length; i += 25) {
+    const part = ids.slice(i, i + 25);
+    detail(`до какого числа скидки: ${Math.min(i + 25, ids.length)} из ${ids.length}`);
+    const input = { ids: part.map((id) => ({ packageid: id })), context: { language: 'english', country_code: String(CFG.storeCountry || 'ru').toUpperCase() }, data_request: { include_basic_info: true } };
+    const j = await get('https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=' + encodeURIComponent(JSON.stringify(input)), { json: true });
+    for (const it of (j && j.response && j.response.store_items) || []) {
+      const id = Number(it.id || it.packageid), opt = it.best_purchase_option || (it.purchase_options || [])[0] || {};
+      const ends = (opt.active_discounts || []).map((d) => Number(d.discount_end_date) || 0).filter((x) => x > 1e9);
+      if (id) { st.ends[id] = { at: now(), end: ends.length ? Math.min(...ends) * 1000 : null }; ok++; }
+    }
+    await pace(1700);
+  }
+  if (ids.length) mark('Сроки скидок', ok > 0, ok ? `получено по ${ok} наборам из ${ids.length}` : 'Steam не отдал сроки — на странице их не будет');
+  for (const p of packs) if (st.ends[p.id] && st.ends[p.id].end > now()) p.ends = st.ends[p.id].end;
+}
+/**
+ * Лента «что изменилось»: набор ушёл в глубокую скидку, подешевел или впервые стал выгодным.
+ * Сравниваем с тем, что видели в прошлый сбор; первый сбор ленту не заполняет — сравнивать не с чем.
+ */
+function detectNews(st, packs, games) {
+  const first = !st.seenDeals;
+  st.seenDeals = st.seenDeals || {}; st.news = st.news || [];
+  const add = (key, kind, name, text, link) => st.news.unshift({ at: now(), key, kind, name, text, link });
+  for (const [list, pre, url] of [[packs, 'sub:', (x) => `https://store.steampowered.com/sub/${x.id}/`], [games, 'app:', (x) => `https://store.steampowered.com/app/${x.appid}/`]]) {
+    for (const x of list) {
+      const key = pre + (x.id || x.appid), was = st.seenDeals[key], cur = { p: x.price, d: x.disc || 0, plus: x.profit > 0 };
+      if (!first) {
+        const tail = `${x.price} ₽${cur.d ? `, скидка ${cur.d}%` : ''}, карточки дадут ${x.rev} ₽`;
+        if (!was) { if (cur.plus) add(key, 'new', x.name, `появился и сразу в плюс: ${tail}`, url(x)); }
+        else if (cur.d >= 75 && was.d < 75) add(key, 'sale', x.name, `ушёл в скидку ${cur.d}% (было ${was.d}%): ${tail}`, url(x));
+        else if (cur.p < was.p * 0.8) add(key, 'cheaper', x.name, `подешевел с ${was.p} до ${x.price} ₽: карточки дадут ${x.rev} ₽`, url(x));
+        else if (cur.plus && !was.plus) add(key, 'plus', x.name, `стал выгодным: ${tail}`, url(x));
+        else if (was.d >= 75 && cur.d < 50) add(key, 'over', x.name, `скидка кончилась: теперь ${x.price} ₽`, url(x));
+      }
+      st.seenDeals[key] = cur;
+    }
+  }
+  st.news = st.news.filter((n) => now() - n.at < 14 * DAY).slice(0, 200);
+  return st.news;
+}
+
 /** цены наборов в других регионах: st.pkgsR[cc][id] = {final, cur, disc, at} */
 async function loadRegionPacks(st, packs) {
   if (!regions.length || !packs.length) return;
@@ -506,7 +556,7 @@ async function loadDeals(st, sce) {
   const cc = encodeURIComponent(CFG.storeCountry);
   { const per = [...sce.byId.values()].map((g) => g.setUsd / g.n).filter((x) => x > 0).sort((a, b) => a - b); saneCardUsd = per.length > 200 ? per[Math.floor(per.length * 0.9)] : Infinity; }
   // 1. цены всех игр с карточками, пачками по 50 (кэш на 12 часов)
-  const need = [...sce.byId.keys()].filter((id) => !st.prices[id] || now() - st.prices[id].at > 12 * 3600e3);
+  const need = [...sce.byId.keys()].filter((id) => !st.prices[id] || now() - st.prices[id].at > (CFG.priceCacheHours || 5) * 3600e3);
   let got = 0, failed = 0, otherCur = 0;
   for (let i = 0; i < need.length; i += 50) {
     const ids = need.slice(i, i + 50);
@@ -596,6 +646,7 @@ async function loadDeals(st, sce) {
   }
   packs.sort((a, b) => b.profit - a.profit);
   try { await loadRegionPacks(st, packs); } catch (e) { log('Сбой в ценах по регионам:', e.message); }
+  try { await loadOfferEnds(st, packs); } catch (e) { log('Сбой в сроках скидок:', e.message); }
   for (const g of cand) {
     const own = (st.appPkgs[g.appid] ? st.appPkgs[g.appid].ids : []).map((id) => ({ id, pk: st.pkgs[id] }))
       .filter((x) => x.pk && x.pk.final != null && x.pk.apps.length === 1 && x.pk.apps[0] === g.appid).sort((a, b) => a.pk.final - b.pk.final)[0];
@@ -603,6 +654,7 @@ async function loadDeals(st, sce) {
   }
   saveState(st);
   log(`Скидки: игр с ценой ${games.length}, в плюс ${games.filter((g) => g.profit > 0).length}; наборов ${packs.length}, в плюс ${packs.filter((p) => p.profit > 0).length}`);
+  try { extra.news = detectNews(st, packs, games.filter((g) => g.profit > -g.price * 0.5 || g.disc >= 75)); } catch (e) { log('Сбой в ленте изменений:', e.message); }
   const shown = games.slice(0, 150); { const wa = new Set(CFG.watchApps); for (const g of games) if (wa.has(g.appid) && !shown.includes(g)) shown.push(g); }
   for (const g of cand) if (g.subid && g.profit > -g.price * 0.5 && shown.length < 300 && !shown.includes(g)) shown.push(g);
   return { games: shown, gamesPlus: games.filter((g) => g.profit > 0).length, packs: (() => { const w = new Set(CFG.watchPackages), out = packs.slice(0, 80); for (const p of packs) if (w.has(p.id) && !out.includes(p)) out.push(p); return out; })() };
@@ -684,7 +736,7 @@ ${plus.map(keyRow).join('\n')}${rest.map(keyRow).join('\n')}</table>` : '<div cl
 ${Object.entries(sources).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="${v.ok ? 'ok' : 'bad'}">${v.ok ? 'работает' : 'не работает'}</td><td class="wrapcell">${esc(v.note)}</td><td>${dt(v.at)}</td></tr>`).join('\n')}</table></div>
 </main></body></html>`;
   fs.writeFileSync(path.join(PUB, 'index.html'), html);
-  fs.writeFileSync(path.join(PUB, 'data.json'), JSON.stringify({ updated: now(), deals, games, upcoming, sets, keys, sources, bots: extra.bots, key: extra.key, ticket: extra.ticket, vol: extra.vol, steamFx: extra.steamFx || st.steamFx || {}, regions, cfg: { usdRub: CFG.usdRub } }));
+  fs.writeFileSync(path.join(PUB, 'data.json'), JSON.stringify({ updated: now(), deals, games, upcoming, sets, keys, sources, bots: extra.bots, key: extra.key, ticket: extra.ticket, vol: extra.vol, steamFx: extra.steamFx || st.steamFx || {}, regions, news: (extra.news || st.news || []).slice(0, 60), cfg: { usdRub: CFG.usdRub } }));
 }
 
 // ============ ПРОХОД ============

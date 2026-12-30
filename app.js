@@ -64,6 +64,7 @@ const DEFAULTS = {
   marketSharePct: 30,       // какую долю суточных продаж карточки можно занять без обвала цены
   updateRepo: 'EvgenyMalkov/steamfarm',   // откуда программа берёт свои обновления (репозиторий GitHub)
   updateBranch: 'main',
+  tgToken: '', tgChat: '',  // оповещения в Telegram: ключ своего бота и номер чата; пусто — не слать
   updateToken: '',          // ключ на чтение — нужен, только если репозиторий закрытый
   retryRounds: 2,           // сколько раз в конце задания повторять аккаунты, у которых Steam или прокси не ответили (каждый раз через другой прокси)
   marketUseProxies: 1,      // запросы рынка к Steam пускать через загруженные прокси (1 — да, 0 — напрямую)
@@ -1319,6 +1320,31 @@ function saveLiq(byApp, cur = 'RUB') {
   if (n) writeJson(LIQ_FILE, liquidity);
 }
 let marketCache = null, marketCacheAt = 0;
+const NEWS_KIND = { new: ['новый', 'ok'], sale: ['скидка', 'ok'], cheaper: ['подешевел', 'ok'], plus: ['стал выгодным', 'ok'], over: ['скидка кончилась', 'warn'] };
+async function tgSend(text) {
+  if (!CFG.tgToken || !CFG.tgChat) return { error: 'Не заданы ключ бота и номер чата' };
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${CFG.tgToken}/sendMessage`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: CFG.tgChat, text: text.slice(0, 3900), disable_web_page_preview: true }), signal: AbortSignal.timeout(20000) });
+    const j = await r.json().catch(() => null);
+    return j && j.ok ? { ok: true } : { error: 'Telegram ответил: ' + ((j && j.description) || 'HTTP ' + r.status) };
+  } catch (e) { return { error: 'Telegram недоступен: ' + (e.message || e) }; }
+}
+/** после сбора рынка: отправить изменения, появившиеся с прошлой отправки */
+async function notifyNews() {
+  const d = readJson(path.join(DIR, 'public', 'data.json'), null), since = CFG.newsSentAt || 0;
+  const fresh = ((d && d.news) || []).filter((n) => n.at > since && n.kind !== 'over');
+  if (!fresh.length) return;
+  CFG.newsSentAt = Date.now(); writeJson(CFG_FILE, { ...DEFAULTS, ...readJson(CFG_FILE, {}), newsSentAt: CFG.newsSentAt });
+  log(`Рынок: новых изменений ${fresh.length} — ${fresh.slice(0, 3).map((n) => n.name).join(', ')}`);
+  if (CFG.tgToken && CFG.tgChat) { const r = await tgSend('steamfarm: ' + fresh.length + ' изм.\n\n' + fresh.slice(0, 15).map((n) => `• ${n.name} — ${n.text}\n${n.link}`).join('\n')); if (r.error) log('  оповещение не ушло: ' + r.error); }
+}
+function newsPanel() {
+  const { d } = marketData(), list = ((d && d.news) || []).slice(0, 12);
+  if (!list.length) return '';
+  return `<h2>Что изменилось</h2><div class="wrap"><table class="tight"><tr><th>Когда</th><th></th><th>Набор или игра</th><th>Что произошло</th></tr>
+${list.map((n) => `<tr><td class="mut">${dt(n.at)}</td><td>${badge((NEWS_KIND[n.kind] || ['', ''])[0], (NEWS_KIND[n.kind] || ['', ''])[1])}</td><td><a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.name)}</a></td><td class="w">${esc(n.text)}</td></tr>`).join('')}</table></div>
+<p class="mut" style="margin:6px 0 0">${CFG.tgToken && CFG.tgChat ? 'Новые строки приходят и в Telegram.' : 'Чтобы это приходило в Telegram, задай ключ бота и номер чата <a href="/settings#tg">в настройках</a>.'}</p>`;
+}
 /** цена ключа/билета на площадке: свежий минимальный лот от сборщика, а если его нет — середина настоящих продаж за сутки */
 function tf2Price(live, k) {
   if (live && live.marketRub) return live;
@@ -1464,7 +1490,7 @@ function startMarket(why) {
   if (watcher.setProxies) watcher.setProxies(CFG.marketUseProxies ? marketProxies() : []);
   if (watcher.setRegions) watcher.setRegions(walletRegions());
   if (watcher.setDemand) watcher.setDemand(Date.now() - (mdb.at || 0) < 7 * 86400e3 ? mdb.apps : null);
-  log(`Рынок: сбор данных начат (${why})`); watcher.runOnce().finally(() => { marketRunning = false; marketCache = null; log('Рынок: сбор данных закончен'); });
+  log(`Рынок: сбор данных начат (${why})`); watcher.runOnce().finally(() => { marketRunning = false; marketCache = null; notifyNews().catch(() => {}); log('Рынок: сбор данных закончен'); });
 }
 // сам обновляет данные рынка: при запуске, если они устарели, и дальше по расписанию
 setInterval(() => {
@@ -1544,7 +1570,7 @@ function buildReport() {
   ln(`\n== ПОСЛЕДНИЕ ОПЕРАЦИИ ==`);
   for (const j of jobsHistory.slice(0, 8)) { ln(`  ${dt(j.startedAt)} ${j.type}: ${j.done} из ${j.total}, успешно ${j.ok}, с ошибкой ${j.fail}, повторов ${j.retried || 0}/${j.fixed || 0}${j.stopped ? ', остановлено' : ''}`); const e = Object.entries(j.errors || {}).sort((a, b) => b[1] - a[1]).slice(0, 8); if (e.length) ln('      ' + e.map(([k, n]) => `${k} — ${n}`).join('; ')); }
   ln(`\n== НАСТРОЙКИ ==`);
-  ln('  ' + Object.entries(CFG).filter(([k]) => !/token|password|secret|proxy$/i.test(k)).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '));
+  ln('  ' + Object.entries(CFG).filter(([k]) => !/token|password|secret|proxy$|tgChat/i.test(k)).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '));
   ln(`\n== ЖУРНАЛ (последние 200 строк) ==`);
   for (const x of logLines.slice(-200)) ln(x);
   // на всякий случай вычищаем всё, что похоже на данные входа в прокси
@@ -1577,7 +1603,7 @@ function regionPanel() {
 <p class="sub">Один и тот же набор стоит в регионах по-разному: цену в каждой валюте издатель ставит сам. Рубли — по внутреннему курсу площадки Steam (его раз в сутки обновляет сам Steam; берём с marketdb.info, запасной путь — цена ключа TF2 в двух валютах). Процент — насколько набор дороже или дешевле российского. «На кошельке» — карточки по ценам базы минус набор, в рублях; сами деньги останутся в валюте аккаунта.</p>
 <p style="margin:0 0 8px">${fxLine}</p>
 <div class="wrap"><table class="tight"><tr><th>Набор</th><th class="n">Карточки дадут</th><th>RUB</th>${curs.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>
-${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a> <span class="mut">· ${p.cardGames} игр</span></td><td class="n">${money(p.rev, 'RUB')}</td>${cell(p, 'RUB')}${curs.map((c) => cell(p, c)).join('')}</tr>`).join('')}</table></div>`;
+${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a> <span class="mut">· ${p.cardGames} игр</span>${p.ends ? `<div class="${p.ends - Date.now() < 86400e3 ? 'warn' : 'mut'}" style="font-size:12px">скидка до ${dt(p.ends)}</div>` : ''}</td><td class="n">${money(p.rev, 'RUB')}</td>${cell(p, 'RUB')}${curs.map((c) => cell(p, c)).join('')}</tr>`).join('')}</table></div>`;
 }
 function pageMarket(q) {
   const { d } = marketData(), R = ratesNow(d), glob = execRate(null);
@@ -1622,6 +1648,7 @@ ${marketProgress()}
 ${ratesPanel(R, d)}
 <p class="mut" style="margin:8px 0 0">Цену, по которой ты берёшь и сдаёшь ключ за деньги, программа узнать не может — она задаётся <a href="/settings#model">в настройках</a>. Остальное берётся из данных.</p>
 
+${newsPanel()}
 ${regionPanel()}
 
 <h2>Варианты</h2>
@@ -1817,6 +1844,9 @@ ${updatePanel()}
 <form onsubmit="const d={};for(const e of this.elements)if(e.name)d[e.name]=e.value;post('/api/settings',d);return false">
 ${SETTINGS.map(([title, items]) => `<div class="panel"${title === 'Рынок и расчёт' ? ' id="model"' : ''}><h3>${title}</h3><div class="sgrid">${items.map(([k, label, hint, min, max, step]) => field(label, `<input name="${k}" type="number" min="${min}" max="${max}" step="${step || 1}" value="${esc(CFG[k])}" required>` + (hint ? `<small>${hint}</small>` : '')).replace('<label', '<label')).join('')}
 ${title === 'Деньги' ? field('Валюта кошельков', `<select name="walletCurrency">${Object.keys(CURRENCIES).map((c) => `<option${c === CFG.walletCurrency ? ' selected' : ''}>${c}</option>`).join('')}</select>`) : ''}</div></div>`).join('')}
+<div class="panel" id="tg"><h3>Оповещения в Telegram</h3><p class="mut" style="margin:0 0 8px">Когда набор уходит в скидку от 75%, дешевеет или впервые становится выгодным, программа пишет в Telegram. Создай бота у @BotFather, вставь его ключ и номер своего чата (его покажет @userinfobot), затем напиши боту любое сообщение. Ключ хранится только в файле настроек на этом компьютере.</p>
+<div class="sgrid">${field('Ключ бота', `<input name="tgToken" type="password" autocomplete="off" placeholder="${CFG.tgToken ? 'задан — оставь пустым, чтобы не менять' : '123456:ABC…'}">`)}${field('Номер чата', `<input name="tgChat" inputmode="numeric" value="${esc(CFG.tgChat)}" placeholder="например 123456789">`)}</div>
+<div class="form" style="margin-top:8px"><button type="button" onclick="post('/api/tg/test')">Отправить проверочное сообщение</button><span class="mut" style="padding-bottom:8px">сначала сохрани настройки</span></div></div>
 <div class="panel"><h3>Отслеживаемые игры</h3><p class="mut" style="margin:0 0 8px">По ним видно, на скольких аккаунтах игра уже есть. Одна игра в строке: номер игры в Steam, пробел, название.</p>
 <textarea name="trackedApps" spellcheck="false" rows="${Math.max(6, Object.keys(CFG.trackedApps).length + 2)}">${esc(Object.entries(CFG.trackedApps).map(([id, n]) => `${id} ${n}`).join('\n'))}</textarea></div>
 <div class="form"><button class="pri">Сохранить</button></div></form>
@@ -1831,6 +1861,8 @@ function saveSettings(body) {
     upd[k] = v;
   }
   if (body.walletCurrency) { if (!CURRENCIES[body.walletCurrency]) return { error: 'Неизвестная валюта' }; upd.walletCurrency = body.walletCurrency; upd.walletCurrencyId = CURRENCIES[body.walletCurrency]; }
+  if (typeof body.tgToken === 'string' && body.tgToken.trim()) { if (!/^\d+:[\w-]{20,}$/.test(body.tgToken.trim())) return { error: 'Ключ бота выглядит не так: должен быть вида 123456:ABC…' }; upd.tgToken = body.tgToken.trim(); }
+  if (typeof body.tgChat === 'string' && body.tgChat.trim() !== String(CFG.tgChat || '')) { if (body.tgChat.trim() && !/^-?\d+$/.test(body.tgChat.trim())) return { error: 'Номер чата — это число' }; upd.tgChat = body.tgChat.trim(); }
   if (typeof body.trackedApps === 'string') {
     const t = {};
     for (const l of body.trackedApps.split(/\r?\n/)) { const m = l.trim().match(/^(\d+)[\s:;,-]+(.+)$/); if (m) t[m[1]] = m[2].trim().slice(0, 60); else if (l.trim()) return { error: `Не понял строку «${l.trim().slice(0, 40)}»: нужен номер игры, пробел и название` }; }
@@ -1839,7 +1871,7 @@ function saveSettings(body) {
   Object.assign(CFG, upd); marketCache = null;
   const file = readJson(CFG_FILE, {});
   writeJson(CFG_FILE, { ...DEFAULTS, ...file, ...upd });
-  log('Настройки сохранены: ' + Object.keys(upd).join(', '));
+  log('Настройки сохранены: ' + Object.keys(upd).map((k) => (k === 'tgToken' ? 'tgToken (скрыт)' : k)).join(', '));
   return { ok: true, msg: 'Настройки сохранены' };
 }
 
@@ -1877,6 +1909,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
       else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '');
+      else if (u.pathname === '/api/tg/test') { const r = await tgSend('steamfarm: проверка связи. Оповещения о скидках будут приходить сюда.'); out = r.error ? r : { ok: true, msg: 'Сообщение отправлено — проверь Telegram' }; }
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
       else if (u.pathname === '/api/reassign') { if (running()) out = { error: 'Идёт задание — прокси можно перераспределить после него' }; else { assignProxies(true); flush(); log('Прокси перераспределены'); out = { ok: true, msg: 'Прокси перераспределены' }; } }
       else if (u.pathname === '/api/market') {
