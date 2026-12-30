@@ -926,7 +926,7 @@ function page(title, tab, body, { live = false } = {}) {
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} — steamfarm</title><style>${CSS}</style></head>
 <body${live ? ' data-live' : ''}><nav><b>steamfarm</b>${updAvailable() ? `<a href="/settings#update" style="color:var(--warn)">обновление ${esc(upd.latest)}</a>` : ''}${TABS.map(([h, t]) => `<a href="${h}"${h === tab ? ' class="on" aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
 <div id="job"${running() ? ' class="show"' : ''}><div class="in"><span class="t">${running() ? esc(job.type) : ''}</span><span class="d"></span><a href="/ops">подробнее</a><button type="button" class="stop dng" onclick="stopJob()">Остановить</button><div class="bar"><i style="width:${job && job.total ? Math.round(job.done / job.total * 100) : 0}%"></i></div></div></div>
-<main>${body}<p class="mut" style="margin:40px 0 0;font-size:12px;overflow-wrap:anywhere">steamfarm ${esc(VERSION)} · папка программы и данных: ${esc(DIR)}</p></main><div id="toasts" role="status" aria-live="polite"></div>
+<main>${body}<p class="mut" style="margin:40px 0 0;font-size:12px;overflow-wrap:anywhere">steamfarm ${esc(VERSION)} · папка программы и данных: ${esc(DIR)} · <a href="/report.txt">скачать сводку для разбора</a> (без паролей и прокси)</p></main><div id="toasts" role="status" aria-live="polite"></div>
 <script>${CLIENT}</script></body></html>`;
 }
 const emptyBox = (text, action = '') => `<div class="empty">${text}${action ? `<div>${action}</div>` : ''}</div>`;
@@ -1471,6 +1471,69 @@ ${card(`${nf(R.walletToCash, 2)} ₽`, `даёт 1 ₽ кошелька, есл�
 ${card(`${nf(R.botRate, 1)} наборов`, `боты берут за ключ · ${R.botRateSource}${b && b.live ? ` · ботов ${nf(b.count)}, лучший курс ${b.best}` : ''}`)}
 ${card(`${nf(R.botsCount * R.botCap * model.PRIOR.botShare)} наборов`, `одной игры боты возьмут сразу · за ${nf(R.botDays)} дней — около ${nf(R.botsCount * R.botCap * model.PRIOR.botShare * (1 + R.botDays / model.PRIOR.botRefillDays))}`)}</div>`;
 }
+/**
+ * Сводка для разбора: всё, что нужно, чтобы понять состояние дел, одним текстом и без секретов —
+ * ни паролей, ни maFile, ни прокси. Пишется в папку report/ раз в две минуты и отдаётся по /report.txt.
+ */
+function buildReport() {
+  const L = [], s = summary(), { d } = marketData(), ln = (...a) => L.push(a.join(' '));
+  const rub = (x) => nf(x, 2) + ' ₽';
+  ln(`steamfarm ${VERSION} · ${new Date().toISOString().slice(0, 19).replace('T', ' ')} UTC · ${process.platform} · node ${process.version}`);
+  ln(`\n== ЗАДАНИЕ ==`);
+  if (job && !job.finishedAt) ln(`${job.type}: ${job.done} из ${job.total}, успешно ${job.ok}, с ошибкой ${job.fail}, повторов ${job.retried || 0}, помогло ${job.fixed || 0}, идёт ${dur(Date.now() - job.startedAt)}`); else ln('сейчас ничего не идёт');
+  ln(`рынок: ${marketRunning ? 'идёт сбор — ' + JSON.stringify(watcher.status ? watcher.status() : {}) : d ? 'данные от ' + ago(d.updated) : 'данных нет'}`);
+  ln(`\n== АККАУНТЫ ==`);
+  ln(`всего ${s.total}, рабочих ${s.ok}, с ошибкой ${s.error}, не проверено ${s.fresh}, без maFile ${s.noSecret}, с ограничением ${s.limited}, прокси ${s.proxies}, без прокси ${s.noProxy}`);
+  ln('ошибки проверки: ' + (Object.entries(s.errors).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([e, n]) => `${e} — ${n}`).join('; ') || 'нет'));
+  ln(`\n== ДЕНЬГИ И КАРТОЧКИ ==`);
+  ln(`кошельки: ${rub(s.walletRub)} на ${s.withBalance} акк.`);
+  ln(`карточки в инвентаре: ${s.invCards} шт. на ${s.invAccounts} акк., ${rub(s.invRub)}`);
+  ln(`ещё можно выбить: ${s.dropsLeft} карточек на ${s.withDrops} акк., ${rub(s.dropsRub)}; просмотрено ${s.scanned} акк.`);
+  const B = [0, 1, 3, 10, 21, 50, 200, Infinity], by = {};
+  for (const a of accounts) {
+    if (!a.wallet || !(a.wallet.balance > 0)) continue;
+    const c = a.wallet.currency || '?', r = toRub(a.wallet.balance, c), o = by[c] || (by[c] = { n: 0, sum: 0, rub: 0, b: B.slice(1).map(() => [0, 0]) });
+    o.n++; o.sum += a.wallet.balance; if (r == null) continue; o.rub += r;
+    const i = B.findIndex((x, k) => k > 0 && r < x) - 1; o.b[i][0]++; o.b[i][1] += r;
+  }
+  ln('по валютам (аккаунтов; сумма; в рублях; курс; источник курса):');
+  for (const [c, o] of Object.entries(by).sort((x, y) => y[1].rub - x[1].rub)) {
+    ln(`  ${c}: ${o.n} акк.; ${nf(o.sum, 2)}; ${rub(o.rub)}; 1 ${c} = ${fxRate(c) == null ? '?' : +fxRate(c).toPrecision(5)} ₽; ${c === 'RUB' ? '—' : steamRate(c) != null ? 'Steam' : fx.rub[c] != null ? 'Банк России' : 'запасной'}`);
+    ln('     по размеру баланса в ₽ [<1 | 1–3 | 3–10 | 10–21 | 21–50 | 50–200 | 200+]: ' + o.b.map(([n, r]) => `${n} акк./${nf(r)} ₽`).join(' | '));
+  }
+  ln(`\n== ИГРЫ НА АККАУНТАХ (невыбитые и в инвентаре) ==`);
+  for (const [id, g] of Object.entries(s.games).sort((a, b) => (b[1].cards + b[1].inv) - (a[1].cards + a[1].inv)).slice(0, 25)) ln(`  ${id} ${g.name || (marketData().sets[id] || [])[2] || ''}: на ${g.accounts} акк. осталось ${g.cards}, в инвентаре ${g.inv}, карточка ≈ ${cardRub(id) == null ? '?' : cardRub(id)} ₽`);
+  ln(`\n== НАБОРЫ ПО РЕГИОНАМ ==`);
+  const packs = ((d && d.deals && d.deals.packs) || []).filter((p) => p.appids);
+  for (const p of packs.slice(0, 25)) {
+    const cells = [['RUB', { local: p.price }], ...Object.entries(p.regions || {})].map(([c, rg]) => {
+      const rate = fxRate(c); if (!rg || rg.local == null || rate == null) return `${c}: ${(rg && rg.note) || 'нет'}`;
+      const n = eligible({ kind: 'sub', price: rg.local, cur: c }).length;
+      return `${c}: ${nf(rg.local, 2)} (≈${nf(rg.local * rate, 2)} ₽), могут купить ${n}`;
+    });
+    ln(`  sub/${p.id} ${p.name} · игр с карточками ${p.cardGames} · карточки дадут ${rub(p.rev)} · скидка ${p.disc}% · ${cells.join(' · ')}`);
+    ln('     ' + (p.cards || []).map((c) => { const l = liqAll()[c.appid]; return `${c.appid} ${c.name}: набор ${c.n} шт./${c.setRub} ₽, ${l ? (l.src === 'mdb' ? `продаж за 30 дн ${l.sales30}, цена продажи ${l.avgLow ?? '?'} ₽` : `замер: ${l.avgLow} ₽, ${l.volPerCard}/сут`) : 'продажи неизвестны'}`; }).join('; '));
+  }
+  if (!packs.length) ln('  данных о наборах нет');
+  ln(`курсы Steam: ${fx.steam ? 'marketdb.info от ' + ago(fx.steamAt) : 'нет'}; продажи карточек за 30 дней: ${mdb.at ? `от ${ago(mdb.at)}, игр ${Object.keys(mdb.apps).length}` : 'не загружены'}`);
+  ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
+  for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
+  ln(`\n== ТЕСТЫ ==`);
+  for (const t of tests.slice(0, 10)) { const o = testTotals(t); ln(`  ${dt(t.createdAt)} ${t.name} [${t.cur || 'свои игры'}] ${t.status}: прошло ${o.done} из ${o.accounts}, ошибок ${o.errors}, потрачено ${rub(o.spent)}, выбито ${o.dropped}, выставлено ${o.listed} на ${rub(o.expected)}, пришло ${o.actualKnown ? rub(o.actualRevenue) : '?'}`); for (const [l, r] of Object.entries(t.results || {}).filter(([, r]) => r.error).slice(0, 5)) ln(`      ${l}: ${r.error}`); }
+  if (!tests.length) ln('  тестов не было');
+  ln(`\n== ПОСЛЕДНИЕ ОПЕРАЦИИ ==`);
+  for (const j of jobsHistory.slice(0, 8)) { ln(`  ${dt(j.startedAt)} ${j.type}: ${j.done} из ${j.total}, успешно ${j.ok}, с ошибкой ${j.fail}, повторов ${j.retried || 0}/${j.fixed || 0}${j.stopped ? ', остановлено' : ''}`); const e = Object.entries(j.errors || {}).sort((a, b) => b[1] - a[1]).slice(0, 8); if (e.length) ln('      ' + e.map(([k, n]) => `${k} — ${n}`).join('; ')); }
+  ln(`\n== НАСТРОЙКИ ==`);
+  ln('  ' + Object.entries(CFG).filter(([k]) => !/token|password|secret|proxy$/i.test(k)).map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', '));
+  ln(`\n== ЖУРНАЛ (последние 200 строк) ==`);
+  for (const x of logLines.slice(-200)) ln(x);
+  // на всякий случай вычищаем всё, что похоже на данные входа в прокси
+  return L.join('\n').replace(/[^\s:@\/]+:[^\s:@\/]+@(?=[\w.-]+:\d+)/g, '***:***@') + '\n';
+}
+const REPORT_DIR = path.join(DIR, 'report');
+function writeReport() { try { fs.mkdirSync(REPORT_DIR, { recursive: true }); fs.writeFileSync(path.join(REPORT_DIR, 'report.txt'), buildReport()); } catch (e) { /* сводка не должна ронять программу */ } }
+setTimeout(writeReport, 15000).unref(); setInterval(writeReport, 120e3).unref();
+
 /** одни и те же наборы в разных регионах: цена в валюте кошелька, в рублях по курсу Steam, итог на кошельке и сколько аккаунтов могут купить */
 function regionPanel() {
   const { d } = marketData();
@@ -1803,6 +1866,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/tests') return send(200, 'text/html; charset=utf-8', pageTests());
     if (u.pathname === '/collect') return send(200, 'text/html; charset=utf-8', pageCollect());
     if (u.pathname === '/money') return send(200, 'text/html; charset=utf-8', pageMoney(u.searchParams));
+    if (u.pathname === '/report.txt') { res.setHeader('Content-Disposition', 'attachment; filename="report.txt"'); return send(200, 'text/plain; charset=utf-8', '\uFEFF' + buildReport()); }
     if (u.pathname === '/money.csv') { res.setHeader('Content-Disposition', 'attachment; filename="money.csv"'); return send(200, 'text/csv; charset=utf-8', moneyCsv(u.searchParams)); }
     if (u.pathname === '/sales') return send(200, 'text/html; charset=utf-8', pageSales());
     if (u.pathname === '/farm') return send(200, 'text/html; charset=utf-8', pageFarm());

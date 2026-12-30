@@ -8,3 +8,4 @@ config.json
 *.zip
 *.tgz
 run.log
+report/
