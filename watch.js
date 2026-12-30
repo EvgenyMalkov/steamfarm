@@ -45,6 +45,13 @@ const DEFAULTS = {
 };
 if (!fs.existsSync(CFG_FILE)) fs.writeFileSync(CFG_FILE, JSON.stringify(DEFAULTS, null, 2));
 const CFG = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')) };
+// Наборы и игры, которые проверяются всегда. Встроенный список дополняет то, что записано в config.json:
+// файл создаётся при первом запуске и сам новых номеров не получает.
+const BUILTIN_PACKAGES = [95016, 96994, 66335, 82862, 76949,      // UBERMOSH Collection, NukGames Pack, EDGE&TRIGGER, JRPG Bundle, Labyronia
+  76471, 55062, 57773, 218803, 76911, 126366];                    // Daedalic Gigantic, Daedalic Armageddon, Shadows of War, Reflex, Ino, Lurk
+const BUILTIN_APPS = [806140, 546980, 400740, 594810, 1363850, 502210, 314830];   // Achievement printer, Midnight Carnival, VERGE:Lost chapter, Color Jumper, THE IMPOSSIBLE, Super Markup Man, Blackguards 2
+CFG.watchPackages = [...new Set([...(CFG.watchPackages || []), ...BUILTIN_PACKAGES].map(Number))];
+CFG.watchApps = [...new Set([...(CFG.watchApps || []), ...BUILTIN_APPS].map(Number))];
 fs.mkdirSync(DATA, { recursive: true });
 fs.mkdirSync(PUB, { recursive: true });
 
@@ -549,6 +556,7 @@ async function loadDeals(st, sce) {
     cand.unshift(...first); for (let i = cand.length - 1; i >= first.length; i--) if (seen.has(cand[i])) cand.splice(i, 1);
     log(`  по спросу: игр с живыми продажами карточек ${hot.length}, в поиск наборов первыми идут ${first.length}`);
   }
+  { const wa = new Set(CFG.watchApps), mine = games.filter((g) => wa.has(g.appid)); for (const g of mine) { const i = cand.indexOf(g); if (i >= 0) cand.splice(i, 1); } cand.unshift(...mine); }   // игры под наблюдением — первыми
   const top = cand.filter((g) => !st.appPkgs[g.appid] || now() - st.appPkgs[g.appid].at > 3 * DAY).slice(0, CFG.packageChecksPerRun);
   let topN = 0;
   for (const g of top) {
@@ -595,8 +603,9 @@ async function loadDeals(st, sce) {
   }
   saveState(st);
   log(`Скидки: игр с ценой ${games.length}, в плюс ${games.filter((g) => g.profit > 0).length}; наборов ${packs.length}, в плюс ${packs.filter((p) => p.profit > 0).length}`);
-  const shown = games.slice(0, 150); for (const g of cand) if (g.subid && g.profit > -g.price * 0.5 && shown.length < 300 && !shown.includes(g)) shown.push(g);
-  return { games: shown, gamesPlus: games.filter((g) => g.profit > 0).length, packs: packs.slice(0, 80) };
+  const shown = games.slice(0, 150); { const wa = new Set(CFG.watchApps); for (const g of games) if (wa.has(g.appid) && !shown.includes(g)) shown.push(g); }
+  for (const g of cand) if (g.subid && g.profit > -g.price * 0.5 && shown.length < 300 && !shown.includes(g)) shown.push(g);
+  return { games: shown, gamesPlus: games.filter((g) => g.profit > 0).length, packs: (() => { const w = new Set(CFG.watchPackages), out = packs.slice(0, 80); for (const p of packs) if (w.has(p.id) && !out.includes(p)) out.push(p); return out; })() };
 }
 
 // ============ СТРАНИЦА ============
