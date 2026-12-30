@@ -1,0 +1,267 @@
+/*
+ * steamops.js — действия с деньгами и предметами в уже открытой сессии аккаунта:
+ *   покупка пакета с кошелька, список карточек в инвентаре, выставление на площадке,
+ *   мобильные подтверждения.
+ *
+ * ВАЖНО: эти запросы собраны по описаниям и открытым проектам и до первого живого прогона
+ * не проверены. Каждый ответ Steam, который не удалось разобрать, сохраняется в data/debug/.
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const SteamTotp = require('steam-totp');
+const { httpRequest, sleep } = require('./farm.js');
+
+const DEBUG_DIR = path.join(__dirname, 'data', 'debug');
+function dump(name, text) {
+  try { fs.mkdirSync(DEBUG_DIR, { recursive: true }); fs.writeFileSync(path.join(DEBUG_DIR, `${Date.now()}_${name}.txt`), String(text).slice(0, 200000)); } catch { /* */ }
+}
+const cookieVal = (cookie, name) => { const m = cookie.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : ''; };
+const tryJson = (s) => { try { return JSON.parse(s); } catch { return null; } };
+
+// ---------- цены и комиссия ----------
+/** «$0.09», «5,67 pуб.», «1 234,5 ₸» → минимальные единицы валюты (центы, копейки) */
+function parsePrice(text) {
+  const t = String(text || '').replace(/[^\d.,]/g, '').replace(/[.,]$/, '');
+  if (!t) return null;
+  const m = t.match(/^(.*?)[.,](\d{1,2})$/);
+  const whole = (m ? m[1] : t).replace(/[.,]/g, ''), frac = m ? m[2].padEnd(2, '0') : '00';
+  return Number(whole || 0) * 100 + Number(frac);
+}
+/** сколько заплатит покупатель, если продавец хочет получить received (минимальные единицы) */
+function buyerPays(received) {
+  return received + Math.max(1, Math.floor(received * 0.05)) + Math.max(1, Math.floor(received * 0.10));
+}
+/** сколько получит продавец при цене для покупателя buyer */
+function sellerGets(buyer) {
+  for (let s = Math.floor(buyer); s > 0; s--) if (buyerPays(s) <= buyer) return s;
+  return 0;
+}
+
+// ---------- инвентарь ----------
+/** Карточки (не фольга по умолчанию) в инвентаре Steam: [{assetid, appid, name, hash, foil, marketable}] */
+function parseInventory(j) {
+  const desc = new Map((j.descriptions || []).map((d) => [`${d.classid}_${d.instanceid}`, d]));
+  const out = [];
+  for (const a of j.assets || []) {
+    const d = desc.get(`${a.classid}_${a.instanceid}`);
+    if (!d) continue;
+    const tags = d.tags || [];
+    if (!tags.some((t) => t.category === 'item_class' && t.internal_name === 'item_class_2')) continue;   // только карточки
+    out.push({ assetid: a.assetid, appid: Number(d.market_fee_app) || Number(String(d.market_hash_name).split('-')[0]), name: d.name, hash: d.market_hash_name,
+      foil: tags.some((t) => t.category === 'cardborder' && t.internal_name === 'cardborder_1'), marketable: d.marketable == 1, tradable: d.tradable == 1 });
+  }
+  return out;
+}
+async function getCards(s, acc) {
+  const r = await httpRequest(`https://steamcommunity.com/inventory/${s.steamid}/753/6?l=english&count=2000`, { cookie: s.cookie, proxy: acc.proxy,
+    headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory` } });
+  if (r.status !== 200) throw new Error('инвентарь: HTTP ' + r.status);
+  const j = tryJson(r.body);
+  if (j === null && r.body.trim() === 'null') return [];      // пустой инвентарь
+  if (!j) { dump('inventory', r.body); throw new Error('инвентарь: ответ не разобран'); }
+  return parseInventory(j);
+}
+
+/** Минимальная цена лота для покупателя, в минимальных единицах валюты currencyId; null — лотов нет */
+async function lowestPrice(hash, currencyId, acc) {
+  const r = await httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=753&currency=${currencyId}&market_hash_name=${encodeURIComponent(hash)}`, { proxy: acc.proxy });
+  if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
+  const j = tryJson(r.body);
+  if (!j || !j.success) { if (r.status !== 200) throw new Error('цена: HTTP ' + r.status); return null; }
+  lastInfo.set(hash, { low: parsePrice(j.lowest_price), median: parsePrice(j.median_price), volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0 });
+  return parsePrice(j.lowest_price);
+}
+const lastInfo = new Map();   // последние ответы площадки по карточке: минимальная цена, медиана, продаж за сутки
+/** сводка ликвидности по играм из уже запрошенных цен: {appid: {cards, avgLow (мин. единицы), volPerCard}} */
+function liquidity(cards) {
+  const by = {};
+  const seen = new Set();
+  for (const c of cards) {
+    const i = lastInfo.get(c.hash);
+    if (!i || i.low == null || seen.has(c.hash)) continue;
+    seen.add(c.hash);
+    const b = by[c.appid] || (by[c.appid] = { cards: 0, low: 0, vol: 0 });
+    b.cards++; b.low += i.low; b.vol += i.volume;
+  }
+  return Object.fromEntries(Object.entries(by).map(([id, b]) => [id, { cards: b.cards, avgLow: Math.round(b.low / b.cards), volPerCard: Math.round(b.vol / b.cards * 10) / 10 }]));
+}
+/** только замер: цены и продажи за сутки по карточкам игр appids, ничего не выставляя */
+async function measure(s, acc, appids, { currencyId } = {}) {
+  const want = new Set(appids.map(Number));
+  const cards = (await getCards(s, acc)).filter((c) => want.has(c.appid));
+  const done = new Set();
+  for (const c of cards) { if (done.has(c.hash)) continue; done.add(c.hash); await lowestPrice(c.hash, currencyId, acc); await sleep(3500); }
+  return liquidity(cards);
+}
+
+// ---------- продажа ----------
+/** Выставить предмет: receive — сколько получит продавец (минимальные единицы валюты кошелька) */
+async function sellItem(s, acc, assetid, receive) {
+  const r = await httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy,
+    form: { sessionid: cookieVal(s.cookie, 'sessionid'), appid: 753, contextid: 6, assetid, amount: 1, price: receive },
+    headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
+  const j = tryJson(r.body);
+  if (!j) { dump('sellitem', `HTTP ${r.status}\n${r.body}`); throw new Error('продажа: HTTP ' + r.status); }
+  if (!j.success) throw new Error('продажа: ' + (j.message || JSON.stringify(j).slice(0, 120)));
+  return { needsConfirmation: !!(j.requires_confirmation || j.needs_mobile_confirmation) };
+}
+
+/** Подтвердить все ожидающие мобильные подтверждения (листинги площадки и обмены) */
+async function confirmAll(s, acc) {
+  if (!acc.identity_secret) throw new Error('нет identity_secret в maFile — подтвердить нечем');
+  const q = (tag) => {
+    const time = Math.floor(Date.now() / 1000);
+    return new URLSearchParams({ p: SteamTotp.getDeviceID(s.steamid), a: s.steamid, k: SteamTotp.getConfirmationKey(acc.identity_secret, time, tag), t: String(time), m: 'react', tag }).toString();
+  };
+  const r = await httpRequest('https://steamcommunity.com/mobileconf/getlist?' + q('list'), { cookie: s.cookie, proxy: acc.proxy });
+  const j = tryJson(r.body);
+  if (!j || !j.success) { dump('mobileconf_list', `HTTP ${r.status}\n${r.body}`); throw new Error('подтверждения: список не получен' + (j && j.message ? ' — ' + j.message : '')); }
+  const list = j.conf || [];
+  let done = 0;
+  for (const c of list) {
+    const a = await httpRequest(`https://steamcommunity.com/mobileconf/ajaxop?op=allow&${q('accept')}&cid=${c.id}&ck=${c.nonce}`, { cookie: s.cookie, proxy: acc.proxy });
+    const aj = tryJson(a.body);
+    if (aj && aj.success) done++; else dump('mobileconf_accept', `HTTP ${a.status}\n${a.body}`);
+    await sleep(400);
+  }
+  return { total: list.length, done };
+}
+
+/**
+ * Продать карточки игр appids. Цена — текущий минимальный лот, но не ниже minBuyerPrice.
+ * Возвращает {listed, expected (сколько придёт на кошелёк, мин. единицы), skipped, confirmed}
+ */
+async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, onState, shouldStop } = {}) {
+  const want = new Set(appids.map(Number));
+  const cards = (await getCards(s, acc)).filter((c) => want.has(c.appid) && c.marketable);
+  const prices = new Map();
+  let listed = 0, expected = 0, skipped = 0, needConf = false;
+  const byApp = {};   // appid → {n, sum}: что выставлено, для учёта продаж
+  for (const c of cards) {
+    if (shouldStop && shouldStop()) break;
+    if (!prices.has(c.hash)) { prices.set(c.hash, await lowestPrice(c.hash, currencyId, acc)); await sleep(3500); }   // площадка режет частые запросы цены
+    const low = prices.get(c.hash);
+    if (low == null) { skipped++; continue; }                 // лотов нет — цену взять неоткуда, не продаём вслепую
+    const buyer = Math.max(low, minBuyerPrice), receive = sellerGets(buyer);
+    if (receive < 1) { skipped++; continue; }
+    if (onState) onState(`выставляю ${c.name} (${listed + 1} из ${cards.length})`);
+    const r = await sellItem(s, acc, c.assetid, receive);
+    listed++; expected += receive; needConf = needConf || r.needsConfirmation;
+    const b = byApp[c.appid] || (byApp[c.appid] = { n: 0, sum: 0 }); b.n++; b.sum += receive;
+    await sleep(1500);
+  }
+  let confirmed = 0;
+  if (needConf) { if (onState) onState('подтверждаю лоты'); await sleep(2000); confirmed = (await confirmAll(s, acc)).done; }
+  return { listed, expected, skipped, confirmed, found: cards.length, byApp, liq: liquidity(cards) };
+}
+
+/** Сколько лотов аккаунта ещё висит на площадке (новый протокол площадки); null — не удалось узнать */
+async function activeListingsCount(s, acc) {
+  try {
+    const qp = encodeURIComponent(JSON.stringify([0, 1, { bGetAllData: false, category: 'active' }]));
+    const r = await httpRequest(`https://steamcommunity.com/market/actions?q=QueryMyListings&qp=${qp}`, { cookie: s.cookie, proxy: acc.proxy, headers: { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' } });
+    const j = tryJson(r.body), d = j && (j.data || j);
+    if (d && Number.isFinite(Number(d.cTotal))) return Number(d.cTotal);
+    dump('mylistings', `HTTP ${r.status}\n${r.body}`);
+  } catch { /* */ }
+  return null;
+}
+
+// ---------- обмены: сбор карточек на один аккаунт ----------
+/** «https://steamcommunity.com/tradeoffer/new/?partner=123&token=AbC» → {partner, partner64, token} или null */
+function parseTradeUrl(url) {
+  const m = String(url || '').match(/partner=(\d+)/), t = String(url || '').match(/token=([\w-]+)/);
+  if (!m || !t) return null;
+  return { partner: m[1], partner64: (76561197960265728n + BigInt(m[1])).toString(), token: t[1] };
+}
+/**
+ * Отправить получателю to = {partner, partner64, token} все обмениваемые карточки (игр appids, либо все, если appids пуст).
+ * Возвращает {cards, byApp: {appid: n}, offers: [id], confirmed}
+ */
+async function sendCards(s, acc, to, { appids, perOffer = 200, onState } = {}) {
+  const want = appids && appids.length ? new Set(appids.map(Number)) : null;
+  const cards = (await getCards(s, acc)).filter((c) => c.tradable && (!want || want.has(c.appid)));
+  const out = { cards: 0, byApp: {}, offers: [], confirmed: 0 };
+  if (!cards.length) return out;
+  const referer = `https://steamcommunity.com/tradeoffer/new/?partner=${to.partner}&token=${to.token}`;
+  let needConf = false;
+  for (let i = 0; i < cards.length; i += perOffer) {
+    const part = cards.slice(i, i + perOffer);
+    if (onState) onState(`отправляю обмен: ${part.length} карточек`);
+    const r = await httpRequest('https://steamcommunity.com/tradeoffer/new/send', { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: referer, Origin: 'https://steamcommunity.com' },
+      form: { sessionid: cookieVal(s.cookie, 'sessionid'), serverid: 1, partner: to.partner64, tradeoffermessage: '', captcha: '',
+        json_tradeoffer: JSON.stringify({ newversion: true, version: 2, me: { assets: part.map((c) => ({ appid: 753, contextid: '6', amount: 1, assetid: c.assetid })), currency: [], ready: false }, them: { assets: [], currency: [], ready: false } }),
+        trade_offer_create_params: JSON.stringify({ trade_offer_access_token: to.token }) } });
+    const j = tryJson(r.body);
+    if (!j || !j.tradeofferid) { dump('tradeoffer_send', `HTTP ${r.status}\n${r.body}`); throw new Error('обмен не отправлен: ' + (j && j.strError ? j.strError : 'HTTP ' + r.status)); }
+    out.offers.push(String(j.tradeofferid)); out.cards += part.length;
+    for (const c of part) out.byApp[c.appid] = (out.byApp[c.appid] || 0) + 1;
+    needConf = needConf || !!j.needs_mobile_confirmation;
+    await sleep(1500);
+  }
+  if (needConf) { if (onState) onState('подтверждаю обмен'); await sleep(2000); out.confirmed = (await confirmAll(s, acc)).done; }
+  return out;
+}
+/** Принять входящий обмен id от отправителя partner64 (сессия получателя) */
+async function acceptOffer(s, acc, id, partner64) {
+  const r = await httpRequest(`https://steamcommunity.com/tradeoffer/${id}/accept`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: `https://steamcommunity.com/tradeoffer/${id}/`, Origin: 'https://steamcommunity.com' },
+    form: { sessionid: cookieVal(s.cookie, 'sessionid'), serverid: 1, tradeofferid: id, partner: partner64, captcha: '' } });
+  const j = tryJson(r.body);
+  if (!j || !j.tradeid) { dump('tradeoffer_accept', `HTTP ${r.status}\n${r.body}`); throw new Error('обмен не принят: ' + (j && j.strError ? j.strError : 'HTTP ' + r.status)); }
+  return true;
+}
+
+// ---------- покупка с кошелька ----------
+/**
+ * Купить пакет (subid) на этот аккаунт за деньги кошелька.
+ * maxTotal — предел итоговой суммы в минимальных единицах: если Steam насчитал больше, покупка отменяется.
+ * Возвращает {total} — списанная сумма в минимальных единицах.
+ */
+async function buyPackage(s, acc, subid, { country, maxTotal }) {
+  const base = { cookie: s.cookie, proxy: acc.proxy };
+  const sessionid = cookieVal(s.cookie, 'sessionid');
+  const token = (cookieVal(s.cookie, 'steamLoginSecure').split('||')[1]) || '';
+  if (!token) throw new Error('покупка: в сессии нет токена доступа');
+  // 1. в корзину
+  const add = await httpRequest(`https://api.steampowered.com/IAccountCartService/AddItemsToCart/v1/?access_token=${encodeURIComponent(token)}`, { proxy: acc.proxy,
+    form: { input_json: JSON.stringify({ user_country: country, items: [{ packageid: Number(subid) }], navdata: { domain: 'store.steampowered.com', controller: 'default', method: 'default', submethod: '', feature: '', depth: 1, countrycode: country, webkey: 0, is_client: false, curator_data: { clanid: 0, listid: 0 }, is_likely_bot: false, is_utm: false } }) } });
+  const addJ = tryJson(add.body);
+  if (add.status !== 200 || !addJ || !addJ.response) { dump('cart_add', `HTTP ${add.status}\n${add.body}`); throw new Error('покупка: не добавилось в корзину (HTTP ' + add.status + ')'); }
+  // 2. начало оплаты
+  const init = await httpRequest('https://checkout.steampowered.com/checkout/inittransaction/', { ...base, headers: { Referer: 'https://checkout.steampowered.com/checkout/?accountcart=1', Origin: 'https://checkout.steampowered.com' },
+    form: { gidShoppingCart: -1, gidReplayOfTransID: -1, bUseAccountCart: 1, PaymentMethod: 'steamaccount', abortPendingTransactions: 0, bHasCardInfo: 0, CardNumber: '', CardExpirationYear: '', CardExpirationMonth: '',
+      FirstName: '', LastName: '', Address: '', AddressTwo: '', Country: country, City: '', State: '', PostalCode: '', Phone: '', ShippingFirstName: '', ShippingLastName: '', ShippingAddress: '', ShippingAddressTwo: '',
+      ShippingCountry: country, ShippingCity: '', ShippingState: '', ShippingPostalCode: '', ShippingPhone: '', bIsGift: 0, GifteeAccountID: 0, GifteeEmail: '', GifteeName: '', GiftMessage: '', Sentiment: '', Signature: '',
+      ScheduledSendOnDate: 0, BankAccount: '', BankCode: '', BankIBAN: '', BankBIC: '', TPBankID: '', BankAccountID: '', bSaveBillingAddress: 1, gidPaymentID: '', bUseRemainingSteamAccount: 1, bPreAuthOnly: 0, sessionid } });
+  const initJ = tryJson(init.body);
+  if (!initJ || initJ.success !== 1 || !initJ.transid) {
+    dump('checkout_init', `HTTP ${init.status}\n${init.body}`);
+    const e = new Error('покупка: Steam не начал оплату' + (initJ ? ` (success=${initJ.success}, detail=${initJ.purchaseresultdetail})` : ` (HTTP ${init.status})`));
+    e.needFreshLogin = !!initJ && initJ.success === 2;   // Steam требует свежий вход по паролю
+    throw e;
+  }
+  const transid = initJ.transid;
+  // 3. итоговая сумма — сверяем с пределом до списания
+  const fin = await httpRequest(`https://checkout.steampowered.com/checkout/getfinalprice/?count=1&transid=${transid}&purchasetype=self&microtxnid=-1&cart=-1&gidReplayOfTransID=-1`, base);
+  const finJ = tryJson(fin.body);
+  if (!finJ || finJ.success !== 1) { dump('checkout_final', `HTTP ${fin.status}\n${fin.body}`); throw new Error('покупка: не получена итоговая сумма'); }
+  const total = Number(finJ.total);
+  if (!(total >= 0) || total > maxTotal) throw new Error(`покупка отменена: Steam насчитал ${total / 100}, предел ${maxTotal / 100}`);
+  // 4. списание
+  const done = await httpRequest('https://checkout.steampowered.com/checkout/finalizetransaction/', { ...base, headers: { Referer: 'https://checkout.steampowered.com/checkout/?accountcart=1', Origin: 'https://checkout.steampowered.com' },
+    form: { transid, CardCVV2: '', browserInfo: JSON.stringify({ language: 'en-US', javaEnabled: 'false', colorDepth: 24, screenHeight: 1080, screenWidth: 1920 }) } });
+  const doneJ = tryJson(done.body);
+  if (!doneJ || ![1, 22].includes(doneJ.success)) { dump('checkout_finalize', `HTTP ${done.status}\n${done.body}`); throw new Error('покупка: списание не прошло' + (doneJ ? ` (success=${doneJ.success}, detail=${doneJ.purchaseresultdetail})` : '')); }
+  // 5. ждём завершения
+  for (let i = 0; i < 12; i++) {
+    await sleep(2500);
+    const st = await httpRequest(`https://checkout.steampowered.com/checkout/transactionstatus/?count=${i + 1}&transid=${transid}`, base);
+    const stJ = tryJson(st.body);
+    if (stJ && stJ.success === 1) return { total };
+    if (stJ && ![22, 1].includes(stJ.success)) { dump('checkout_status', st.body); throw new Error(`покупка: Steam отклонил (success=${stJ.success}, detail=${stJ.purchaseresultdetail})`); }
+  }
+  throw new Error('покупка: Steam не подтвердил завершение за 30 секунд — проверь аккаунт вручную');
+}
+
+module.exports = { parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };

@@ -1,0 +1,187 @@
+/*
+ * farm.js — фарм карточек на одном аккаунте.
+ *
+ * Как это работает:
+ *   1. Входим в Steam (по сохранённому токену, а если его нет — по паролю и коду из maFile).
+ *   2. Получаем веб-сессию и читаем страницу значков: у каждой игры там написано,
+ *      сколько карточек ещё может выпасть.
+ *   3. Ставим статус «в игре» для первой игры, где остались карточки. Сама игра не запускается.
+ *   4. Раз в несколько минут перечитываем значки. Игра выбита — берём следующую.
+ *   5. Карточек не осталось — выходим.
+ */
+'use strict';
+const https = require('https');
+const path = require('path');
+const SteamUser = require('steam-user');
+const SteamTotp = require('steam-totp');
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const { SocksProxyAgent } = require('socks-proxy-agent');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const eres = (e) => (e && e.eresult != null ? (SteamUser.EResult[e.eresult] || String(e.eresult)) : (e && e.message) || String(e));
+
+function agentFor(proxy) {
+  if (!proxy) return undefined;
+  return /^socks/i.test(proxy) ? new SocksProxyAgent(proxy) : new HttpsProxyAgent(proxy);
+}
+
+/** Запрос через прокси аккаунта; opts.form — тело POST в виде формы. Возвращает {status, body, location} */
+function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const body = form ? new URLSearchParams(form).toString() : null;
+    const req = https.request(url, {
+      method: form ? 'POST' : 'GET',
+      agent: agentFor(proxy),
+      headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9',
+        ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(body) } : {}), ...headers },
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '' }));
+    });
+    req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+const httpGet = (url, opts) => httpRequest(url, opts);
+
+/** Разбор страницы значков: [{appid, name, remaining}] только для игр, где карточки ещё падают */
+function parseBadges(html) {
+  const out = [];
+  const rows = html.split(/<div class="badge_row[\s"]/).slice(1);
+  for (const row of rows) {
+    const app = row.match(/\/gamecards\/(\d+)/);
+    const rem = row.match(/progress_info_bold">\s*(\d+)\s+card drops? remaining/i);
+    if (!app || !rem) continue;
+    const title = row.match(/<div class="badge_title">\s*([\s\S]*?)(?:&nbsp;|<span|<\/div>)/);
+    out.push({ appid: Number(app[1]), name: title ? title[1].replace(/<[^>]+>/g, '').trim() : String(app[1]), remaining: Number(rem[1]) });
+  }
+  const pages = [...html.matchAll(/[?&]p=(\d+)/g)].map((m) => Number(m[1]));
+  return { games: out.filter((g) => g.remaining > 0), pages: pages.length ? Math.max(...pages) : 1, looksLikeBadges: /badge_row|badges_sheet|profile_badges/.test(html) };
+}
+
+/** Сколько карточек осталось выбить на аккаунте — по всем страницам значков */
+async function fetchDrops(steamid, cookie, proxy) {
+  const all = [];
+  let pages = 1;
+  for (let p = 1; p <= pages && p <= 20; p++) {
+    const r = await httpGet(`https://steamcommunity.com/profiles/${steamid}/badges/?l=english&p=${p}`, { cookie, proxy });
+    if (r.status === 302 && /login/i.test(r.location)) throw new Error('веб-сессия не принята (перенаправило на вход)');
+    if (r.status !== 200) throw new Error('значки: HTTP ' + r.status);
+    const parsed = parseBadges(r.body);
+    if (p === 1 && !parsed.looksLikeBadges) throw new Error('страница значков не распознана');
+    all.push(...parsed.games);
+    pages = parsed.pages;
+    if (p < pages) await sleep(1500);
+  }
+  return all;
+}
+
+/**
+ * Вход в аккаунт. Возвращает {user, steamid, cookie, refreshToken}.
+ * opts: {dataDir, timeoutSec}
+ */
+function login(acc, opts, useToken = true) {
+  return new Promise((resolve, reject) => {
+    const o = { autoRelogin: false, dataDirectory: opts.dataDir };
+    if (acc.proxy) o[/^socks/i.test(acc.proxy) ? 'socksProxy' : 'httpProxy'] = acc.proxy;
+    const user = new SteamUser(o);
+    let settled = false, newToken = '';
+    const fail = (err) => {
+      if (settled) return; settled = true; clearTimeout(timer);
+      try { user.logOff(); } catch { /* */ }
+      user.removeAllListeners(); user.on('error', () => {});
+      reject(new Error(err));
+    };
+    const timer = setTimeout(() => fail('timeout'), (opts.timeoutSec || 45) * 1000);
+    user.on('refreshToken', (t) => { newToken = t; });
+    user.on('error', (e) => {
+      if (useToken && acc.refreshToken && !settled) {          // токен протух — пробуем обычный вход
+        settled = true; clearTimeout(timer);
+        try { user.logOff(); } catch { /* */ }
+        user.removeAllListeners(); user.on('error', () => {});
+        acc.refreshToken = '';
+        return login(acc, opts, false).then(resolve, reject);
+      }
+      fail(eres(e));
+    });
+    user.on('loggedOn', () => { try { user.setPersona(SteamUser.EPersonaState.Invisible); user.webLogOn(); } catch (e) { fail(e.message); } });
+    user.on('webSession', (sessionID, cookies) => {
+      if (settled) return; settled = true; clearTimeout(timer);
+      user.removeAllListeners('error'); user.on('error', () => {});
+      resolve({ user, steamid: user.steamID.getSteamID64(), cookie: cookies.map((c) => c.split(';')[0]).join('; '), refreshToken: newToken });
+    });
+    if (useToken && acc.refreshToken) user.logOn({ refreshToken: acc.refreshToken });
+    else if (!acc.shared_secret) fail('нет maFile');
+    else user.logOn({ accountName: acc.login, password: acc.password, twoFactorCode: SteamTotp.generateAuthCode(acc.shared_secret) });
+  });
+}
+
+/**
+ * Фарм в уже открытой сессии s (её вернул login).
+ * opts: {scanOnly, onlyApps: [appid] | null, checkEveryMin, maxHoursPerGame, onState(text), shouldStop()}
+ * Возвращает {drops: [{appid,name,remaining}], dropped, stopped?}
+ */
+async function farmSession(s, acc, opts) {
+  const state = (t) => opts.onState && opts.onState(t);
+  const only = opts.onlyApps && opts.onlyApps.length ? new Set(opts.onlyApps.map(Number)) : null;
+  let lost = null, gotItems = false;
+  const onErr = (e) => { lost = eres(e); }, onDisc = () => { lost = lost || 'связь потеряна'; }, onItems = (n) => { if (n > 0) gotItems = true; };
+  s.user.on('error', onErr); s.user.on('disconnected', onDisc); s.user.on('newItems', onItems);
+  let dropped = 0, drops = [];
+  const skipped = new Set();
+  try {
+    let before = null, current = null, since = 0;
+    for (;;) {
+      state('читаю значки');
+      drops = await fetchDrops(s.steamid, s.cookie, acc.proxy);
+      const mine = only ? drops.filter((g) => only.has(g.appid)) : drops;
+      const total = mine.reduce((n, g) => n + g.remaining, 0);
+      if (before != null && total < before) dropped += before - total;
+      before = total;
+      if (opts.scanOnly) break;
+      const todo = mine.filter((g) => !skipped.has(g.appid));
+      if (!todo.length) break;
+      const next = current && todo.find((g) => g.appid === current.appid) || todo[0];
+      if (!current || current.appid !== next.appid) { current = next; since = Date.now(); s.user.gamesPlayed([next.appid]); }
+      else {
+        if (next.remaining < current.remaining) since = Date.now();                       // карточка выпала — отсчёт заново
+        else if (Date.now() - since > (opts.maxHoursPerGame || 8) * 3600e3) { skipped.add(next.appid); current = null; continue; } // игра не отдаёт карточки
+        current = next;
+      }
+      state(`фармит ${next.name}, осталось ${next.remaining} (всего ${total})`);
+      // ждём либо уведомления о новом предмете, либо очередной плановой проверки
+      gotItems = false;
+      const until = Date.now() + (opts.checkEveryMin || 10) * 60000;
+      while (Date.now() < until && !gotItems) {
+        if (lost) throw new Error(lost);
+        if (opts.shouldStop && opts.shouldStop()) return { drops, dropped, stopped: true };
+        await sleep(2000);
+      }
+      if (gotItems) await sleep(5000);
+    }
+    return { drops, dropped };
+  } finally {
+    try { s.user.gamesPlayed([]); } catch { /* */ }
+    s.user.removeListener('error', onErr); s.user.removeListener('disconnected', onDisc); s.user.removeListener('newItems', onItems);
+  }
+}
+
+function closeSession(s) {
+  try { s.user.logOff(); } catch { /* */ }
+  s.user.removeAllListeners(); s.user.on('error', () => {});
+}
+
+/** Фарм одного аккаунта целиком: вход, фарм, выход. opts — как у farmSession плюс {dataDir, timeoutSec} */
+async function farmAccount(acc, opts) {
+  if (opts.onState) opts.onState('вход');
+  const s = await login(acc, opts);
+  if (s.refreshToken) acc.refreshToken = s.refreshToken;
+  acc.steamid = s.steamid;
+  try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
+}
+
+module.exports = { farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
