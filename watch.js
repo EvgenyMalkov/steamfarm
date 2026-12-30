@@ -413,6 +413,71 @@ async function checkItemDefs(g) {
   mark('Описания предметов (Web API)', true, 'работает');
 }
 
+// ---------- регионы: валюты кошельков, кроме основной. Задаёт панель по своим аккаунтам ----------
+let regions = [];   // [{cur:'UAH', cc:'ua', id:18}]
+function setRegions(list) { regions = (list || []).filter((r) => r && r.cur && r.cc && r.id).slice(0, 6); }
+/** «74,50₴», «Rp 37 499», «Rp 37.499», «1.234,56» → число. Разделитель с 1–2 цифрами в конце — дробная часть, иначе разряды */
+function parseAmount(text) {
+  const t = String(text || '').replace(/[^\d.,]/g, '').replace(/^[.,]+|[.,]+$/g, '');
+  if (!t) return null;
+  const m = t.match(/^(.*)[.,](\d{1,2})$/);
+  const v = m ? Number(m[1].replace(/[.,]/g, '') + '.' + m[2]) : Number(t.replace(/[.,]/g, ''));
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+/**
+ * Курс самого Steam: одна и та же вещь (ключ TF2) на площадке в двух валютах. Steam пересчитывает лот своим курсом,
+ * который обновляет раз в сутки, — отношение цен и есть этот курс. Возвращает {UAH: {rub, at}}.
+ */
+async function loadSteamFx(st, keyRub) {
+  st.steamFx = st.steamFx || {};
+  if (!regions.length) return st.steamFx;
+  const item = encodeURIComponent('Mann Co. Supply Crate Key');
+  // рублёвую цену берём заново, вплотную к остальным: сравнивать можно только один и тот же лот
+  let rub = keyRub;
+  const again = await get(`https://steamcommunity.com/market/priceoverview/?appid=440&currency=5&market_hash_name=${item}`, { json: true });
+  if (again && again.success && parseAmount(again.lowest_price)) rub = parseAmount(again.lowest_price);
+  if (!rub) { mark('Курсы валют Steam', false, 'нет рублёвой цены ключа — сравнивать не с чем'); return st.steamFx; }
+  let ok = 0;
+  for (const r of regions) {
+    await sleep(1500);
+    const k = await get(`https://steamcommunity.com/market/priceoverview/?appid=440&currency=${r.id}&market_hash_name=${item}`, { json: true });
+    const local = k && k.success ? parseAmount(k.lowest_price) : null;
+    if (local) { st.steamFx[r.cur] = { rub: rub / local, at: now(), keyLocal: local, keyRub: rub }; ok++; }
+  }
+  mark('Курсы валют Steam', ok > 0, ok ? regions.filter((r) => st.steamFx[r.cur]).map((r) => `1 ${r.cur} = ${+(st.steamFx[r.cur].rub).toPrecision(4)} ₽`).join(', ') : 'площадка не ответила — остаются курсы Банка России');
+  return st.steamFx;
+}
+/** цены наборов в других регионах: st.pkgsR[cc][id] = {final, cur, disc, at} */
+async function loadRegionPacks(st, packs) {
+  if (!regions.length || !packs.length) return;
+  st.pkgsR = st.pkgsR || {};
+  const watch = new Set((CFG.watchPackages || []).map(Number));
+  const list = packs.filter((p) => watch.has(p.id)).concat(packs.filter((p) => !watch.has(p.id)).slice(0, 15));
+  const todo = [];
+  for (const r of regions) for (const p of list) { const c = (st.pkgsR[r.cc] || {})[p.id]; if (!c || now() - c.at > DAY) todo.push([r, p]); }
+  let n = 0, ok = 0;
+  for (const [r, p] of todo) {
+    detail(`цены наборов в других регионах: ${++n} из ${todo.length}`);
+    const j = await get(`https://store.steampowered.com/api/packagedetails?packageids=${p.id}&cc=${r.cc}`, { json: true });
+    if (!j) { await sleep(3000); continue; }
+    const d = j[p.id] && j[p.id].success ? j[p.id].data : null;
+    (st.pkgsR[r.cc] = st.pkgsR[r.cc] || {})[p.id] = { at: now(), final: d && d.price ? d.price.final : null, cur: d && d.price ? d.price.currency : null, disc: d && d.price ? d.price.discount_percent : 0 };
+    ok++;
+    await pace(1700);
+  }
+  if (todo.length) mark('Цены наборов по регионам', ok > 0, `регионы: ${regions.map((r) => r.cur).join(', ')}; запрошено ${ok} из ${todo.length}`);
+  for (const p of packs) {
+    p.regions = {};
+    for (const r of regions) {
+      const c = (st.pkgsR[r.cc] || {})[p.id];
+      if (!c) continue;
+      // валюта ответа должна совпасть с валютой кошельков: иначе регион продаёт в другой валюте и цена нам не подходит
+      p.regions[r.cur] = c.final != null && c.cur === r.cur ? { local: c.final / 100, disc: c.disc } : { local: null, note: c.final == null ? 'в этом регионе не продаётся' : `продаётся за ${c.cur}` };
+    }
+  }
+  saveState(st);
+}
+
 // ============ ИСТОЧНИК 4: цены магазина Steam — игры и наборы дешевле своих карточек ============
 /** сколько рублей в кошелёк дают карточки одной игры с одного аккаунта (выпадает половина набора) */
 let saneCardUsd = Infinity;   // потолок цены карточки: дешевле стоят 9 из 10 наборов базы. Выше — лоты мёртвых игр, которые никто не покупает
@@ -506,6 +571,7 @@ async function loadDeals(st, sce) {
       rev: r2(rev), profit: r2(rev - price), perGame: r2(price / cardGames.length) });
   }
   packs.sort((a, b) => b.profit - a.profit);
+  try { await loadRegionPacks(st, packs); } catch (e) { log('Сбой в ценах по регионам:', e.message); }
   for (const g of cand) {
     const own = (st.appPkgs[g.appid] ? st.appPkgs[g.appid].ids : []).map((id) => ({ id, pk: st.pkgs[id] }))
       .filter((x) => x.pk && x.pk.final != null && x.pk.apps.length === 1 && x.pk.apps[0] === g.appid).sort((a, b) => a.pk.final - b.pk.final)[0];
@@ -593,7 +659,7 @@ ${plus.map(keyRow).join('\n')}${rest.map(keyRow).join('\n')}</table>` : '<div cl
 ${Object.entries(sources).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="${v.ok ? 'ok' : 'bad'}">${v.ok ? 'работает' : 'не работает'}</td><td class="wrapcell">${esc(v.note)}</td><td>${dt(v.at)}</td></tr>`).join('\n')}</table></div>
 </main></body></html>`;
   fs.writeFileSync(path.join(PUB, 'index.html'), html);
-  fs.writeFileSync(path.join(PUB, 'data.json'), JSON.stringify({ updated: now(), deals, games, upcoming, sets, keys, sources, bots: extra.bots, key: extra.key, ticket: extra.ticket, vol: extra.vol, cfg: { usdRub: CFG.usdRub } }));
+  fs.writeFileSync(path.join(PUB, 'data.json'), JSON.stringify({ updated: now(), deals, games, upcoming, sets, keys, sources, bots: extra.bots, key: extra.key, ticket: extra.ticket, vol: extra.vol, steamFx: extra.steamFx || st.steamFx || {}, regions, cfg: { usdRub: CFG.usdRub } }));
 }
 
 // ============ ПРОХОД ============
@@ -661,6 +727,7 @@ async function runOnce() {
       } catch (e) { mark(label, false, e.message); }
       await sleep(1500);
     }
+    try { extra.steamFx = await loadSteamFx(st, extra.key && extra.key.marketRub); } catch (e) { mark('Курсы валют Steam', false, e.message); }
     stage(3, 'магазины оптовиков');
     const shops = await loadShops();
     stage(4, 'сверка ключей оптовиков с играми');
@@ -714,4 +781,4 @@ if (require.main === module) {
   else if (cmd === 'loop') { serve(); runOnce(); setInterval(runOnce, CFG.runEveryHours * 3600e3); }
   else console.log('Команды: run | serve | loop');
 }
-module.exports = { status, setProxies, proxyStat, _test: { setProxyGet: (f) => { proxyGet = f; }, get, proxyCool }, parseTradeBots, parseStoreResults, parseMarketCount, parseSteamKeyStore, parseBaty, parseGamesForFarm, norm, sellerNet, runOnce };
+module.exports = { status, setProxies, setRegions, parseAmount, proxyStat, _test: { setProxyGet: (f) => { proxyGet = f; }, get, proxyCool }, parseTradeBots, parseStoreResults, parseMarketCount, parseSteamKeyStore, parseBaty, parseGamesForFarm, norm, sellerNet, runOnce };

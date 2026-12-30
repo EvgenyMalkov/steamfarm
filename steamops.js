@@ -132,7 +132,7 @@ async function confirmAll(s, acc) {
  * Продать карточки игр appids. Цена — текущий минимальный лот, но не ниже minBuyerPrice.
  * Возвращает {listed, expected (сколько придёт на кошелёк, мин. единицы), skipped, confirmed}
  */
-async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, onState, shouldStop } = {}) {
+async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeOnly = false, onState, shouldStop } = {}) {
   const want = new Set(appids.map(Number));
   const cards = (await getCards(s, acc)).filter((c) => want.has(c.appid) && c.marketable);
   const prices = new Map();
@@ -143,7 +143,9 @@ async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, onStat
     if (!prices.has(c.hash)) { prices.set(c.hash, await lowestPrice(c.hash, currencyId, acc)); await sleep(3500); }   // площадка режет частые запросы цены
     const low = prices.get(c.hash);
     if (low == null) { skipped++; continue; }                 // лотов нет — цену взять неоткуда, не продаём вслепую
-    const buyer = Math.max(low, minBuyerPrice), receive = sellerGets(buyer);
+    const buyer = Math.max(low, minBuyerPrice);
+    let receive = sellerGets(buyer);
+    if (wholeOnly) receive = Math.floor(receive / 100) * 100;      // валюта без копеек: Steam принимает только целые суммы
     if (receive < 1) { skipped++; continue; }
     if (onState) onState(`выставляю ${c.name} (${listed + 1} из ${cards.length})`);
     const r = await sellItem(s, acc, c.assetid, receive);
