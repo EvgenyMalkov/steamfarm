@@ -300,4 +300,5 @@ async function marketAccess(s, acc) {
   return { known: true, allowed: !!Number(j.allowed), reason: Number(j.reason) || 0, allowedAt: Number(j.allowed_at_time) ? Number(j.allowed_at_time) * 1000 : 0, cooldownDays: Number(j.new_device_cooldown_days) || 0, at: Date.now() };
 }
 
-module.exports = { webLoginTransfer, marketAccess, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+const lastVolume = (hash) => (lastInfo.get(hash) || {}).volume || 0;
+module.exports = { webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
