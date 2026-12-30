@@ -88,9 +88,12 @@ function proxyGetReal(url, proxy, headers, hops = 0) {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && hops < 4) { res.resume(); return resolve(proxyGetReal(new URL(res.headers.location, url).toString(), proxy, headers, hops + 1)); }
       let data = ''; res.setEncoding('utf8');
       res.on('data', (c) => { data += c; });
+      res.on('error', reject);
+      res.on('aborted', () => reject(new Error('aborted')));
       res.on('end', () => resolve({ status: res.statusCode, body: data }));
     });
     req.setTimeout(30000, () => req.destroy(new Error('timeout')));
+    req.on('socket', (sock) => { if (!sock.listenerCount('error')) sock.on('error', () => {}); });   // обрыв соединения с прокси не должен ронять программу
     req.on('error', reject);
     req.end();
   });

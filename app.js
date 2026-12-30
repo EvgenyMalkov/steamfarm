@@ -73,6 +73,17 @@ const DEFAULTS = {
   trackedApps: { 357070: 'UBERMOSH', 515570: 'UBERMOSH Vol.3', 640380: 'UBERMOSH Vol.5', 586350: 'UBERMOSH:WRAITH', 444940: 'UBERMOSH:BLACK', 440: 'TF2' },
 };
 if (!fs.existsSync(CFG_FILE)) fs.writeFileSync(CFG_FILE, JSON.stringify(DEFAULTS, null, 2));
+// Программа держит тысячи соединений через прокси, и любое из них может оборваться в любой момент.
+// Обрыв одного соединения не должен останавливать всё: записываем и работаем дальше.
+const netErr = { n: 0, last: '' };
+function survive(kind, e) {
+  const msg = String((e && (e.code || e.message)) || e);
+  if (/ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|socket hang up|aborted|Proxy|proxy|TLS|SSL|ERR_STREAM|ERR_SOCKET|write after end|other side closed|UND_ERR/i.test(msg + ' ' + String((e && e.stack) || ''))) { netErr.n++; netErr.last = msg; return; }
+  try { log(`Непредвиденная ошибка (${kind}), программа продолжает работать: ${(e && e.stack) || e}`); } catch { console.error(e); }
+}
+process.on('uncaughtException', (e) => survive('исключение', e));
+process.on('unhandledRejection', (e) => survive('отказ', e));
+setInterval(() => { if (netErr.n) { try { log(`Оборвалось соединений за минуту: ${netErr.n} (последнее: ${netErr.last}) — это обычные сбои прокси, работа продолжается`); } catch { /* */ } netErr.n = 0; } }, 60e3).unref();
 const CFG = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(CFG_FILE, 'utf8')) };
 if (CFG.keyBuyRub === 155 && !CFG.ratesFromDealer) { CFG.keyBuyRub = 147; CFG.ratesFromDealer = 1; }   // 155 было прикидкой; 147 — цена продавца ключей от 30.12.2026
 if (CFG.trackedApps && CFG.trackedApps['449680'] === 'UBERMOSH:BLACK') { delete CFG.trackedApps['449680']; CFG.trackedApps['444940'] = 'UBERMOSH:BLACK'; }   // раньше здесь стоял неверный номер игры
@@ -1288,7 +1299,7 @@ function startMarket(why) {
 }
 // сам обновляет данные рынка: при запуске, если они устарели, и дальше по расписанию
 setInterval(() => {
-  if (!CFG.marketEveryHours || marketRunning || process.env.FARM_FAKE) return;
+  if (!CFG.marketEveryHours || marketRunning || process.env.FARM_FAKE || running()) return;   // пока идёт задание по аккаунтам, рынок сам не стартует — не делим с ним прокси
   const d = marketData().d;
   if (!d || Date.now() - d.updated > CFG.marketEveryHours * 3600e3) startMarket('по расписанию');
 }, 60e3).unref();
