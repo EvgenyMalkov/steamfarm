@@ -90,6 +90,35 @@ const saveTests = () => writeJson(TESTS_FILE, tests);
 // учёт продаж: open[логин][appid] = {n, sum} — что висит на площадке; days['2026-12-29'][appid] = {n, sum} — что продалось в этот день
 let sales = readJson(SALES_FILE, { open: {}, days: {}, syncAt: 0 });
 const saveSales = () => writeJson(SALES_FILE, sales);
+// ---------- курсы валют к рублю: кошельки аккаунтов бывают в разных валютах ----------
+const FX_FILE = path.join(DATA, 'fx.json');
+let fx = readJson(FX_FILE, { at: 0, rub: {}, source: '' });       // rub[код] — сколько рублей в одной единице валюты
+// запасные курсы на случай, если источник не ответил (порядок величин, не точные значения)
+const FX_FALLBACK = { RUB: 1, USD: 77, EUR: 90, GBP: 103, IDR: 0.0047, KZT: 0.15, TRY: 1.8, UAH: 1.85, CNY: 10.8, INR: 0.9, BRL: 14, ARS: 0.06, PLN: 21, VND: 0.003, PHP: 1.3, MYR: 18, THB: 2.3, KRW: 0.055, JPY: 0.5, CAD: 56, AUD: 51, MXN: 4.2, CLP: 0.08, COP: 0.019, PEN: 21, ZAR: 4.2, HKD: 9.9, TWD: 2.4, SGD: 59, SAR: 20.5, AED: 21, ILS: 21, QAR: 21, KWD: 250, CHF: 96, NOK: 7.5, NZD: 46, UYU: 1.9, CRC: 0.15 };
+const fxRate = (cur) => (cur === 'RUB' ? 1 : fx.rub[cur] ?? FX_FALLBACK[cur] ?? null);
+/** сумма в рублях; null — курс этой валюты неизвестен */
+const toRub = (x, cur) => { const r = fxRate(cur || 'RUB'); return r == null || x == null ? null : x * r; };
+const fxExact = (cur) => cur === 'RUB' || fx.rub[cur] != null;
+async function loadFx() {
+  const rub = {};
+  let source = '';
+  try {   // курсы Банка России
+    const j = await (await fetch('https://www.cbr-xml-daily.ru/daily_json.js', { signal: AbortSignal.timeout(20000) })).json();
+    for (const [code, v] of Object.entries(j.Valute || {})) if (v.Value > 0 && v.Nominal > 0) rub[code] = v.Value / v.Nominal;
+    if (Object.keys(rub).length) source = 'Банк России';
+  } catch { /* пробуем второй источник */ }
+  try {   // второй источник — добирает валюты, которых нет у Банка России
+    const j = await (await fetch('https://open.er-api.com/v6/latest/RUB', { signal: AbortSignal.timeout(20000) })).json();
+    let n = 0;
+    for (const [code, v] of Object.entries(j.rates || {})) if (v > 0 && rub[code] == null) { rub[code] = 1 / v; n++; }
+    if (n) source = source ? source + ' и open.er-api.com' : 'open.er-api.com';
+  } catch { /* останутся запасные курсы */ }
+  if (Object.keys(rub).length > 5) { fx = { at: Date.now(), rub, source }; writeJson(FX_FILE, fx); log(`Курсы валют обновлены (${source}): ${Object.keys(rub).length} валют`); }
+  else log('Курсы валют получить не удалось — в пересчёте запасные значения');
+}
+setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (fx.at || 0) > 12 * 3600e3) loadFx(); }, 3000).unref();
+setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (fx.at || 0) > 12 * 3600e3) loadFx(); }, 3600e3).unref();
+
 // движение денег: каждое изменение баланса с причиной. {at, login, d — изменение, bal — баланс после, type: buy|sale|other, note}
 const LEDGER_FILE = path.join(DATA, 'ledger.json');
 let ledger = readJson(LEDGER_FILE, []);
@@ -98,7 +127,7 @@ setInterval(() => { if (ledgerDirty) { ledgerDirty = false; writeJson(LEDGER_FIL
 function addLedger(acc, d, bal, type, note) {
   d = Math.round(d * 100) / 100;
   if (!d) return;
-  ledger.unshift({ at: Date.now(), login: acc.login, d, bal: bal == null ? null : Math.round(bal * 100) / 100, type, note: String(note || '').slice(0, 120) });
+  ledger.unshift({ at: Date.now(), login: acc.login, cur: acc.wallet && acc.wallet.currency ? acc.wallet.currency : CFG.walletCurrency, d, bal: bal == null ? null : Math.round(bal * 100) / 100, type, note: String(note || '').slice(0, 120) });
   if (ledger.length > 300000) ledger.length = 300000;
   ledgerDirty = true;
 }
@@ -299,7 +328,7 @@ function fakeCheck(acc) { // для проверки интерфейса без
   return new Promise((r) => setTimeout(() => {
     const h = crypto.createHash('md5').update(acc.login).digest();
     if (h[0] < 20) return r({ ok: false, error: ['InvalidPassword', 'RateLimitExceeded', 'timeout'][h[1] % 3] });
-    r({ ok: true, data: { steamid: (76561197960265728n + BigInt(h.readUInt32BE(2))).toString(), wallet: { has: true, currency: 'RUB', balance: acc.balSeen && acc.wallet ? acc.wallet.balance : h[3] < 90 ? 0 : (h[4] % 60) + h[5] / 100 },
+    r({ ok: true, data: { steamid: (76561197960265728n + BigInt(h.readUInt32BE(2))).toString(), wallet: { has: true, currency: h[6] < 110 ? 'IDR' : 'RUB', balance: acc.balSeen && acc.wallet ? acc.wallet.balance : h[3] < 90 ? 0 : ((h[4] % 60) + h[5] / 100) * (h[6] < 110 ? 25 : 1) },
       limited: h[6] < 8, communityBanned: false, locked: false, vac: [730], gamesCount: 1 + (h[7] % 4), owned: h[8] < 235 ? [357070] : [], country: 'RU', emailValidated: true } });
   }, 60 + Math.random() * 120));
 }
@@ -365,6 +394,7 @@ function filterAccounts(f, find, e, g, c) {
   else if (f === 'new') list = list.filter((a) => a.status !== 'ok' && a.status !== 'error');
   else if (f === 'money') list = list.filter((a) => a.wallet && a.wallet.balance > 0);
   else if (f === 'drops') list = list.filter((a) => a.dropsLeft > 0);
+  else if (f === 'inv') list = list.filter((a) => a.inv && a.inv.n > 0);
   else if (f === 'listed') list = list.filter((a) => sales.open[a.login]);
   else if (f === 'limited') list = list.filter((a) => a.limited);
   else if (f === 'blocked') list = list.filter((a) => a.communityBanned || a.locked);
@@ -376,14 +406,20 @@ function filterAccounts(f, find, e, g, c) {
   if (find) list = list.filter((a) => a.login.toLowerCase().includes(find) || (a.steamid || '').includes(find) || (a.proxy || '').replace(/\/\/[^@/]*@/, '//').toLowerCase().includes(find));
   return list;
 }
-function sortAccounts(list, s) {
-  if (!s) return list;
-  const l = list.slice();
-  if (s === 'login') l.sort((a, b) => a.login.localeCompare(b.login));
-  else if (s === 'money') l.sort((a, b) => (b.wallet ? b.wallet.balance : -1) - (a.wallet ? a.wallet.balance : -1));
-  else if (s === 'drops') l.sort((a, b) => (b.dropsLeft ?? -1) - (a.dropsLeft ?? -1));
-  else if (s === 'checked') l.sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0));
-  return l;
+const openLots = (a) => { const o = sales.open[a.login]; return o ? Object.values(o).reduce((n, x) => n + x.n, 0) : 0; };
+const ACC_SORT = {
+  login: (a) => a.login.toLowerCase(), state: (a) => (a.status === 'ok' ? 0 : a.status === 'error' ? 2 : 1) + (a.error || ''),
+  money: (a) => (a.wallet ? toRub(a.wallet.balance, a.wallet.currency) ?? -1 : -1), region: (a) => (a.wallet && a.wallet.currency) || '~',
+  drops: (a) => a.dropsLeft ?? -1, dropsv: (a) => (a.dropsLeft == null ? -1 : cardValue(a).drops), inv: (a) => (a.inv ? a.inv.n : -1), invv: (a) => (a.inv ? cardValue(a).inv : -1),
+  lots: openLots, games: (a) => a.gamesCount ?? -1, proxy: (a) => a.proxy || '~', checked: (a) => a.checkedAt || 0,
+};
+function sortAccounts(list, s, o) {
+  const key = ACC_SORT[s];
+  if (!key) return list;
+  const dir = o === 'asc' ? 1 : -1;
+  const keyed = list.map((a) => [key(a), a]);
+  keyed.sort((x, y) => (x[0] < y[0] ? -dir : x[0] > y[0] ? dir : 0));
+  return keyed.map((x) => x[1]);
 }
 function startCheck(scope, limit, x = {}) {
   let list = scope === 'one' ? accounts.filter((a) => a.login === x.login) : scope === 'filter' ? filterAccounts(x.f || 'all', String(x.q || '').toLowerCase(), x.e || '', x.g || '', x.c || '').filter((a) => a.shared_secret)
@@ -409,7 +445,21 @@ function startFarm(mode, limit, login) {
     const opts = { scanOnly, checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec,
       onState: (t) => me.active.set(acc.login, t), shouldStop: () => me.stop };
     try {
-      const r = await (process.env.FARM_FAKE ? fakeFarm(acc, opts) : farm.farmAccount(acc, opts));
+      let r;
+      if (process.env.FARM_FAKE) { r = await fakeFarm(acc, opts); if (scanOnly) { const h = crypto.createHash('md5').update(acc.login + 'inv').digest(); acc.inv = h[0] < 90 ? { n: 1 + h[1] % 6, apps: { 357070: 1 + h[1] % 6 }, at: Date.now() } : { n: 0, apps: {}, at: Date.now() }; } }
+      else {
+        opts.onState('вход');
+        const s = await farm.login(acc, opts);
+        if (s.refreshToken) acc.refreshToken = s.refreshToken;
+        acc.steamid = s.steamid;
+        try {
+          r = await farm.farmSession(s, acc, opts);
+          if (scanOnly || !r.stopped) {   // заодно смотрим, какие карточки уже лежат в инвентаре
+            try { opts.onState('инвентарь'); const cards = await ops.getCards(s, acc); const apps = {}; for (const c of cards) apps[c.appid] = (apps[c.appid] || 0) + 1; acc.inv = { n: cards.length, apps, at: Date.now() }; acc.invError = ''; }
+            catch (e) { acc.invError = String(e.message || e); }
+          }
+        } finally { farm.closeSession(s); }
+      }
       acc.drops = r.drops; acc.dropsLeft = r.drops.reduce((n, g) => n + g.remaining, 0); acc.dropsAt = Date.now(); acc.farmError = '';
       acc.cardsFarmed = (acc.cardsFarmed || 0) + r.dropped; me.dropped += r.dropped;
       if (acc.status !== 'ok') { acc.status = 'ok'; acc.error = ''; }
@@ -503,7 +553,9 @@ async function testWorker(t, acc, me) {
     res.dropped = f.dropped; saveTests();
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
     if (f.drops) { acc.drops = f.drops; acc.dropsLeft = f.drops.reduce((n, g) => n + g.remaining, 0); acc.dropsAt = Date.now(); acc.farmError = ''; }
-    if (!f.stopped && t.sell !== false) {
+    const curOk = !acc.wallet || !acc.wallet.currency || acc.wallet.currency === CFG.walletCurrency;
+    if (!f.stopped && t.sell !== false && !curOk) res.note = `кошелёк в ${acc.wallet.currency}: продажа пропущена, карточки остались на аккаунте`;
+    if (!f.stopped && t.sell !== false && curOk) {
       state('продажа');
       const sold = await ops.sellCards(s, acc, t.appids, { currencyId: CFG.walletCurrencyId, minBuyerPrice: Math.round(CFG.minCardPrice * 100), onState: state, shouldStop: () => me.stop });
       saveLiq(sold.liq);
@@ -712,9 +764,25 @@ function startCollect(tradeUrl, appid, limit) {
 }
 
 // ---------------- сводка ----------------
+/** сколько получит продавец за одну карточку игры по базе наборов, в рублях; null — набора нет в базе */
+function cardRub(appid) {
+  const { sets, sane } = marketData(), v = sets[appid];
+  if (!v || !v[0]) return null;
+  const l = liquidity[appid];
+  const buyer = l && l.avgLow ? l.avgLow : Math.min(v[1] / v[0], sane ? sane.cap : Infinity);   // без замера не верим ценам мёртвых игр
+  return model.sellerGets(Math.round(buyer * 100)) / 100;
+}
+/** стоимость карточек аккаунта: тех, что ещё выпадут, и тех, что уже лежат в инвентаре */
+function cardValue(a) {
+  let drops = 0, inv = 0, unknown = 0;
+  for (const g of a.drops || []) { const c = cardRub(g.appid); if (c == null) unknown += g.remaining; else drops += g.remaining * c; }
+  for (const [id, n] of Object.entries((a.inv && a.inv.apps) || {})) { const c = cardRub(id); if (c == null) unknown += n; else inv += n * c; }
+  return { drops, inv, unknown };
+}
 function summary() {
   const s = { total: accounts.length, ok: 0, error: 0, fresh: 0, noSecret: 0, limited: 0, communityBanned: 0, locked: 0, withBalance: 0, wallet: {}, tracked: {}, errors: {}, proxies: proxies.length, noProxy: 0 };
   s.scanned = 0; s.withDrops = 0; s.dropsLeft = 0; s.cardsFarmed = 0; s.games = {};
+  s.walletRub = 0; s.walletNoRate = 0; s.dropsRub = 0; s.invCards = 0; s.invRub = 0; s.invAccounts = 0;
   for (const id of Object.keys(CFG.trackedApps)) s.tracked[id] = 0;
   for (const a of accounts) {
     if (a.status === 'ok') s.ok++; else if (a.status === 'error') { s.error++; s.errors[a.error] = (s.errors[a.error] || 0) + 1; } else s.fresh++;
@@ -723,11 +791,14 @@ function summary() {
     if (a.limited) s.limited++;
     if (a.communityBanned) s.communityBanned++;
     if (a.locked) s.locked++;
-    if (a.wallet && a.wallet.balance > 0) { s.withBalance++; s.wallet[a.wallet.currency] = (s.wallet[a.wallet.currency] || 0) + a.wallet.balance; }
+    if (a.wallet && a.wallet.balance > 0) { s.withBalance++; s.wallet[a.wallet.currency] = (s.wallet[a.wallet.currency] || 0) + a.wallet.balance; const r = toRub(a.wallet.balance, a.wallet.currency); if (r == null) s.walletNoRate++; else s.walletRub += r; }
+    if (a.drops && a.drops.length || a.inv) { const v = cardValue(a); s.dropsRub += v.drops; s.invRub += v.inv; }
+    if (a.inv && a.inv.n) { s.invCards += a.inv.n; s.invAccounts++; }
     for (const id of a.owned || []) if (id in s.tracked) s.tracked[id]++;
     if (a.dropsLeft != null) { s.scanned++; if (a.dropsLeft > 0) s.withDrops++; s.dropsLeft += a.dropsLeft; }
     s.cardsFarmed += a.cardsFarmed || 0;
-    for (const g of a.drops || []) { const x = s.games[g.appid] || (s.games[g.appid] = { name: g.name, accounts: 0, cards: 0 }); x.accounts++; x.cards += g.remaining; }
+    for (const g of a.drops || []) { const x = s.games[g.appid] || (s.games[g.appid] = { name: g.name, accounts: 0, cards: 0, inv: 0 }); x.accounts++; x.cards += g.remaining; }
+    for (const [id, n] of Object.entries((a.inv && a.inv.apps) || {})) { const x = s.games[id] || (s.games[id] = { name: '', accounts: 0, cards: 0, inv: 0 }); x.inv += n; }
   }
   return s;
 }
@@ -740,7 +811,7 @@ const dt = (t) => { if (!t) return ''; const d = new Date(t), now = new Date(); 
 const ago = (t) => { if (!t) return 'никогда'; const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'только что' : m < 60 ? `${m} мин назад` : m < 48 * 60 ? `${Math.round(m / 60)} ч назад` : `${Math.round(m / 1440)} дн назад`; };
 const dur = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? `${s} с` : s < 3600 ? `${Math.floor(s / 60)} мин ${s % 60} с` : `${Math.floor(s / 3600)} ч ${Math.floor(s % 3600 / 60)} мин`; };
 const nf = (x, d = 0) => Number(x || 0).toLocaleString('ru-RU', { minimumFractionDigits: d, maximumFractionDigits: d });
-const SYM = { RUB: '₽', USD: '$', EUR: '€', KZT: '₸', TRY: '₺', UAH: '₴', GBP: '£' };
+const SYM = { RUB: '₽', USD: '$', EUR: '€', KZT: '₸', TRY: '₺', UAH: '₴', GBP: '£', IDR: 'Rp', INR: '₹', CNY: '¥', JPY: '¥', KRW: '₩', VND: '₫', PHP: '₱', BRL: 'R$', PLN: 'zł', THB: '฿', ILS: '₪' };
 const sym = (c = CFG.walletCurrency) => SYM[c] || c;
 const money = (x, c) => `${nf(x, 2)} ${sym(c)}`;
 const signed = (x, c) => `${x >= 0 ? '+' : '−'}${nf(Math.abs(x), 2)} ${sym(c)}`;
@@ -789,7 +860,13 @@ function pageHome() {
     { done: !!market, t: 'Собрать данные рынка', d: market ? `обновлены ${ago(market.updated)}` : 'какие игры и наборы сейчас стоят дешевле своих карточек', a: linkBtn('/market', 'К рынку') },
     { done: tests.length > 0, t: 'Запустить тест на 1 аккаунте', d: tests.length ? `тестов запущено: ${nf(tests.length)}` : 'купить, выбить, продать и посмотреть отчёт', a: linkBtn('/tests', 'К тестам') },
   ];
-  const wallet = Object.entries(s.wallet).map(([c, v]) => card(money(v, c), `на кошельках · ${nf(s.withBalance)} акк.`, '', '/accounts?f=money')).join('') || card(money(0), 'на кошельках', '', '/accounts?f=money');
+  const wallet = (() => {
+    const parts = Object.entries(s.wallet).sort((x, y) => (toRub(y[1], y[0]) || 0) - (toRub(x[1], x[0]) || 0));
+    const other = parts.filter(([c]) => c !== 'RUB');
+    const note = other.length ? ' · ' + parts.slice(0, 4).map(([c, v]) => money(v, c)).join(' + ') + (parts.length > 4 ? ' …' : '') : '';
+    const approx = other.some(([c]) => !fxExact(c));
+    return card(`${other.length ? '≈ ' : ''}${money(s.walletRub, 'RUB')}`, `на кошельках, в рублях · ${nf(s.withBalance)} акк.${note}${s.walletNoRate ? ` · без курса ${nf(s.walletNoRate)} акк.` : ''}${approx ? ' · часть по запасному курсу' : ''}`, '', '/accounts?f=money&s=money');
+  })();
   const errs = Object.entries(s.errors).sort((a, b) => b[1] - a[1]);
   const last = jobsHistory.slice(0, 5);
   return page('Обзор', '/', `<h1>Обзор</h1>
@@ -806,7 +883,7 @@ ${(() => { const m = {}; for (const a of accounts) if (a.status === 'ok') { cons
 
 <h2>Деньги и карточки</h2>
 <div class="cards">${wallet}${card(money(sr.tot.today.sum), `продано сегодня · ${nf(sr.tot.today.n)} карточек`, sr.tot.today.sum ? 'ok' : '', '/sales')}${card(money(sr.tot.week.sum), 'продано за 7 дней', '', '/sales')}
-${card(money(sr.tot.open.sum), `висит на площадке · ${nf(sr.tot.open.n)} лотов`, sr.tot.open.n ? 'warn' : '', '/sales')}${card(nf(s.dropsLeft), `карточек осталось выбить · ${nf(s.withDrops)} акк.`, s.dropsLeft ? 'ok' : '', '/accounts?f=drops')}${card(nf(s.cardsFarmed), 'карточек выбито программой', '', '/farm')}</div>
+${card(money(sr.tot.open.sum), `висит на площадке · ${nf(sr.tot.open.n)} лотов`, sr.tot.open.n ? 'warn' : '', '/sales')}${card(nf(s.dropsLeft), `карточек осталось выбить · ${nf(s.withDrops)} акк. · ≈ ${money(s.dropsRub, 'RUB')}`, s.dropsLeft ? 'ok' : '', '/accounts?f=drops&s=drops')}${card(nf(s.invCards), `карточек лежит в инвентарях · ${nf(s.invAccounts)} акк. · ≈ ${money(s.invRub, 'RUB')}`, s.invCards ? 'ok' : '', '/accounts?f=inv&s=inv')}${card(nf(s.cardsFarmed), 'карточек выбито программой', '', '/farm')}</div>
 
 <h2>Последние операции</h2>
 ${last.length ? `<div class="wrap">${opsTable(last)}</div><p style="margin-top:10px"><a href="/ops">Все операции и журнал</a></p>` : `<div class="wrap">${emptyBox('Операций ещё не было.')}</div>`}
@@ -841,20 +918,25 @@ ${(j.errList || []).length ? `<p class="mut" style="margin:8px 0 0">Аккаун
 <p class="mut" style="margin-top:8px">Последние 500 записей; полный журнал — в файле data/farm.log.</p>`, { live: true });
 }
 
-const FILTERS = [['all', 'все'], ['ok', 'в порядке'], ['error', 'с ошибкой'], ['new', 'не проверялись'], ['money', 'с деньгами'], ['drops', 'с невыбитыми карточками'], ['listed', 'с лотами на площадке'], ['limited', 'с лимитом'], ['blocked', 'бан или блокировка'], ['nosecret', 'без maFile'], ['noproxy', 'без прокси']];
-const SORTS = [['', 'как в файле'], ['login', 'по логину'], ['money', 'по балансу'], ['drops', 'по карточкам'], ['checked', 'давно не проверялись']];
+// прежние «с невыбитыми карточками» дополняем отбором по инвентарю
+const FILTERS = [['all', 'все'], ['ok', 'в порядке'], ['error', 'с ошибкой'], ['new', 'не проверялись'], ['money', 'с деньгами'], ['drops', 'с невыбитыми карточками'], ['inv', 'с карточками в инвентаре'], ['listed', 'с лотами на площадке'], ['limited', 'с лимитом'], ['blocked', 'бан или блокировка'], ['nosecret', 'без maFile'], ['noproxy', 'без прокси']];
 function pageAccounts(q) {
-  const f = q.get('f') || 'all', find = (q.get('q') || '').trim().toLowerCase(), e = q.get('e') || '', g = q.get('g') || '', c = q.get('c') || '', sort = q.get('s') || (f === 'money' ? 'money' : f === 'drops' ? 'drops' : ''), per = [50, 100, 500].includes(+q.get('n')) ? +q.get('n') : 100;
-  const list = sortAccounts(filterAccounts(f, find, e, g, c), sort);
+  const f = q.get('f') || 'all', find = (q.get('q') || '').trim().toLowerCase(), e = q.get('e') || '', g = q.get('g') || '', c = q.get('c') || '', sort = q.get('s') || (f === 'money' ? 'money' : f === 'drops' ? 'drops' : ''), ord = q.get('o') === 'asc' ? 'asc' : 'desc', per = [50, 100, 500].includes(+q.get('n')) ? +q.get('n') : 100;
+  const list = sortAccounts(filterAccounts(f, find, e, g, c), sort, q.get('s') ? ord : 'desc');
   const curs = {}; for (const a of accounts) if (a.status === 'ok') { const k = a.wallet && a.wallet.currency ? a.wallet.currency : '?'; curs[k] = (curs[k] || 0) + 1; }
   const pages = Math.max(1, Math.ceil(list.length / per)), pg = Math.min(pages, Math.max(1, +q.get('p') || 1)), rows = list.slice((pg - 1) * per, pg * per);
-  const qs = (o) => '/accounts?' + new URLSearchParams(Object.entries({ f, q: find, e, g, c, s: q.get('s') || '', n: per === 100 ? '' : per, ...o }).filter(([, v]) => v !== '' && v != null)).toString();
-  const s = summary(), cnt = { all: s.total, ok: s.ok, error: s.error, new: s.fresh, money: s.withBalance, drops: s.withDrops, listed: Object.keys(sales.open).length, limited: s.limited, blocked: s.communityBanned + s.locked, nosecret: s.noSecret, noproxy: s.noProxy };
+  const qs = (o) => '/accounts?' + new URLSearchParams(Object.entries({ f, q: find, e, g, c, s: q.get('s') || '', o: q.get('s') && ord === 'asc' ? 'asc' : '', n: per === 100 ? '' : per, ...o }).filter(([, v]) => v !== '' && v != null)).toString();
+  const s = summary(), cnt = { all: s.total, ok: s.ok, error: s.error, new: s.fresh, money: s.withBalance, drops: s.withDrops, inv: s.invAccounts, listed: Object.keys(sales.open).length, limited: s.limited, blocked: s.communityBanned + s.locked, nosecret: s.noSecret, noproxy: s.noProxy };
   const proxyHost = (p) => { try { return new URL(p).host; } catch { return p || ''; } };
   const filtered = f !== 'all' || find || e || g || c;
   const state = (a) => (a.status === 'ok' ? badge('в порядке', 'ok') : a.status === 'error' ? `${badge('ошибка', 'bad')}<span class="bad">${esc(a.error)}</span>${errHint(a.error) ? `<div class="mut">${esc(errHint(a.error))}</div>` : ''}` : a.shared_secret ? badge('не проверялся') : badge('нет maFile', 'warn'));
   const flags = (a) => [a.limited ? badge('лимит', 'warn') : '', a.communityBanned ? badge('бан сообщества', 'bad') : '', a.locked ? badge('блокировка', 'bad') : '', !a.identity_secret && a.shared_secret ? badge('нет identity_secret', 'warn') : '', a.farmError ? badge('ошибка фарма', 'bad') : ''].join('');
-  const openN = (a) => { const o = sales.open[a.login]; return o ? Object.values(o).reduce((n, x) => n + x.n, 0) : 0; };
+  const openN = openLots;
+  // заголовок столбца: нажатие сортирует, повторное — меняет направление
+  const th = (key, label, num, firstAsc) => { const on = q.get('s') === key, next = on ? (ord === 'asc' ? 'desc' : 'asc') : firstAsc ? 'asc' : 'desc';
+    return `<th${num ? ' class="n"' : ''}><a href="${qs({ s: key, o: next === 'asc' ? 'asc' : '', p: '' })}" style="color:inherit;text-decoration:none" title="Сортировать">${label}${on ? (ord === 'asc' ? ' ▲' : ' ▼') : ''}</a></th>`; };
+  const rubNote = (a) => { if (!a.wallet || a.wallet.currency === 'RUB' || !a.wallet.currency) return ''; const r = toRub(a.wallet.balance, a.wallet.currency); return r == null ? '<div class="mut" style="font-size:12px">курс неизвестен</div>' : `<div class="mut" style="font-size:12px">≈ ${nf(r, 2)} ₽</div>`; };
+  const cardCell = (n, v) => (n == null ? '' : n ? `${nf(n)}<div class="mut" style="font-size:12px">≈ ${nf(v, 2)} ₽</div>` : '<span class="mut">0</span>');
   return page('Аккаунты', '/accounts', `<h1>Аккаунты</h1>
 <p class="sub">${nf(s.total)} аккаунтов, ${nf(s.proxies)} прокси. Нажми на логин, чтобы увидеть всё по аккаунту.</p>
 
@@ -879,15 +961,16 @@ ${limitField(20)}${jobBtn('Проверить', 'pri', !s.total, 'Сначала
 ${field('Поиск', `<input name="q" placeholder="логин, SteamID или прокси" value="${esc(find)}">`, 'grow')}
 ${field('Есть игра', `<select name="g"><option value="">любая</option>${Object.entries(CFG.trackedApps).map(([id, n]) => `<option value="${id}"${g === id ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select>`)}
 ${field('Регион кошелька', `<select name="c"><option value="">любой</option>${Object.entries(curs).sort((x, y) => y[1] - x[1]).map(([k, n]) => `<option value="${esc(k)}"${c === k ? ' selected' : ''}>${k === '?' ? 'неизвестен' : esc(k)} (${nf(n)})</option>`).join('')}</select>`)}
-${field('Порядок', `<select name="s">${SORTS.map(([v, t]) => `<option value="${v}"${v === (q.get('s') || '') ? ' selected' : ''}>${t}</option>`).join('')}</select>`)}
+${q.get('s') ? `<input type="hidden" name="s" value="${esc(q.get('s'))}"><input type="hidden" name="o" value="${ord === 'asc' ? 'asc' : ''}">` : ''}
 ${field('На странице', `<select name="n">${[50, 100, 500].map((n) => `<option${n === per ? ' selected' : ''}>${n}</option>`).join('')}</select>`)}
 <button>Показать</button>${filtered ? '<a href="/accounts" style="padding-bottom:8px">сбросить</a>' : ''}</form>
 ${e ? `<p class="sub">Только с ошибкой «${esc(e)}»${errHint(e) ? ' — ' + esc(errHint(e)) : ''}.</p>` : ''}
 <div class="head"><span class="mut">Найдено ${nf(list.length)}${list.length > per ? `, показаны ${nf((pg - 1) * per + 1)}–${nf(Math.min(pg * per, list.length))}` : ''}</span>
 <span style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">${list.length && filtered ? `<form style="margin:0" onsubmit="post('/api/check',{scope:'filter',f:'${esc(f)}',q:'${esc(find)}',e:'${esc(e)}',g:'${esc(g)}',c:'${esc(c)}'});return false">${jobBtn(`Проверить найденные (${nf(list.length)})`, '')}</form>` : ''}<a href="/accounts.csv${filtered ? qs({}).slice(9) : ''}">выгрузить ${filtered ? 'найденные' : 'все'} в CSV</a></span></div>
-<div class="wrap">${rows.length ? `<table><tr><th>Логин</th><th>Состояние</th><th class="n">Кошелёк</th><th>Регион</th><th class="n">Карточек осталось</th><th class="n">Лотов</th><th class="n">Игр</th><th>Отметки</th><th>Прокси</th><th>Проверен</th></tr>
-${rows.map((a) => `<tr><td>${accLink(a.login)}</td><td class="${a.status === 'error' ? 'w' : ''}">${state(a)}</td><td class="n">${a.wallet ? money(a.wallet.balance, a.wallet.currency) : ''}</td><td>${a.wallet && a.wallet.currency ? esc(a.wallet.currency) : a.status === 'ok' ? '<span class="mut">—</span>' : ''}</td><td class="n">${a.dropsLeft ?? ''}</td><td class="n">${openN(a) || ''}</td><td class="n">${a.gamesCount ?? ''}</td>
-<td>${flags(a)}</td><td class="mut">${esc(proxyHost(a.proxy)) || badge('нет', 'warn')}</td><td class="mut">${a.checkedAt ? dt(a.checkedAt) : ''}</td></tr>`).join('\n')}</table>`
+<div class="wrap">${rows.length ? `<table><tr>${th('login', 'Логин', 0, 1)}${th('state', 'Состояние', 0, 1)}${th('money', 'Кошелёк', 1)}${th('region', 'Регион', 0, 1)}${th('drops', 'Осталось выбить', 1)}${th('inv', 'В инвентаре', 1)}${th('lots', 'Лотов', 1)}${th('games', 'Игр', 1)}<th>Отметки</th>${th('proxy', 'Прокси', 0, 1)}${th('checked', 'Проверен', 0)}</tr>
+${rows.map((a) => { const v = a.dropsLeft != null || a.inv ? cardValue(a) : null; return `<tr><td>${accLink(a.login)}</td><td class="${a.status === 'error' ? 'w' : ''}">${state(a)}</td><td class="n">${a.wallet ? money(a.wallet.balance, a.wallet.currency) + rubNote(a) : ''}</td><td>${a.wallet && a.wallet.currency ? esc(a.wallet.currency) : a.status === 'ok' ? '<span class="mut">—</span>' : ''}</td>
+<td class="n">${cardCell(a.dropsLeft, v ? v.drops : 0)}</td><td class="n">${cardCell(a.inv ? a.inv.n : null, v ? v.inv : 0)}</td><td class="n">${openN(a) || ''}</td><td class="n">${a.gamesCount ?? ''}</td>
+<td>${flags(a)}</td><td class="mut">${esc(proxyHost(a.proxy)) || badge('нет', 'warn')}</td><td class="mut">${a.checkedAt ? dt(a.checkedAt) : ''}</td></tr>`; }).join('\n')}</table>`
     : emptyBox(s.total ? 'Под эти условия ничего не подошло.' : 'Аккаунтов пока нет. Раскрой «Добавить аккаунты и прокси» выше.', s.total ? linkBtn('/accounts', 'Сбросить условия') : '')}</div>
 ${pages > 1 ? `<div class="pager">${pg > 1 ? `<a href="${qs({ p: pg - 1 })}">← назад</a>` : ''}<span class="mut">страница ${pg} из ${nf(pages)}</span>${pg < pages ? `<a href="${qs({ p: pg + 1 })}">дальше →</a>` : ''}</div>` : ''}`);
 }
@@ -914,7 +997,7 @@ function pageAccount(q) {
   return page(a.login, '/accounts', `<p style="margin:0 0 10px"><a href="/accounts">← Аккаунты</a></p>
 <div class="head"><h1 style="margin:0">${esc(a.login)}</h1><span>${a.status === 'ok' ? badge('в порядке', 'ok') : a.status === 'error' ? badge('ошибка', 'bad') : badge('не проверялся')}${a.limited ? badge('лимит', 'warn') : ''}${a.communityBanned ? badge('бан сообщества', 'bad') : ''}${a.locked ? badge('блокировка', 'bad') : ''}</span></div>
 ${a.status === 'error' ? `<p class="bad" style="margin:0 0 12px">${esc(a.error)}${errHint(a.error) ? ` <span class="mut">— ${esc(errHint(a.error))}</span>` : ''}</p>` : ''}
-<div class="cards">${card(a.wallet ? money(a.wallet.balance, a.wallet.currency) : '—', 'кошелёк')}${card(a.dropsLeft ?? '—', 'карточек осталось выбить', a.dropsLeft ? 'ok' : '')}${card(nf(a.cardsFarmed || 0), 'выбито программой')}
+<div class="cards">${card(a.wallet ? money(a.wallet.balance, a.wallet.currency) : '—', a.wallet && a.wallet.currency && a.wallet.currency !== 'RUB' && toRub(a.wallet.balance, a.wallet.currency) != null ? `кошелёк · ≈ ${money(toRub(a.wallet.balance, a.wallet.currency), 'RUB')}` : 'кошелёк')}${card(a.dropsLeft ?? '—', 'карточек осталось выбить', a.dropsLeft ? 'ok' : '')}${card(nf(a.cardsFarmed || 0), 'выбито программой')}
 ${card(nf(openList.reduce((n, [, x]) => n + x.n, 0)), `лотов на площадке · ${money(openList.reduce((n, [, x]) => n + x.sum, 0))}`)}${card(a.gamesCount ?? '—', 'игр на аккаунте')}</div>
 
 <div class="form"><form style="margin:0" onsubmit="post('/api/check',{scope:'one',login:${login}});return false">${jobBtn('Проверить аккаунт', 'pri', !a.shared_secret, 'Нет maFile — войти не получится')}</form>
@@ -938,7 +1021,8 @@ ${a.steamid ? `<a href="https://steamcommunity.com/profiles/${esc(a.steamid)}" t
 <dt>Карточки собраны</dt><dd>${a.collectedAt ? dt(a.collectedAt) : '<span class="mut">ещё нет</span>'}</dd></dl></div>
 
 <div class="panel"><h3>Игры</h3>
-${(a.drops || []).length ? `<div class="wrap"><table><tr><th>Невыбитые карточки</th><th class="n">Осталось</th></tr>${a.drops.map((g) => `<tr><td>${esc(g.name || names[g.appid] || 'игра ' + g.appid)}</td><td class="n">${g.remaining}</td></tr>`).join('')}</table></div>` : `<p class="mut" style="margin:0 0 10px">${a.dropsLeft == null ? (a.farmError ? 'Посчитать карточки не получилось — см. ошибку слева.' : 'Карточки ещё не считались.') : 'Невыбитых карточек нет.'}</p>`}
+${(a.drops || []).length ? `<div class="wrap"><table><tr><th>Невыбитые карточки</th><th class="n">Осталось</th><th class="n">Стоят, ₽</th></tr>${a.drops.map((g) => `<tr><td>${esc(g.name || names[g.appid] || 'игра ' + g.appid)}</td><td class="n">${g.remaining}</td><td class="n">${cardRub(g.appid) == null ? '?' : nf(g.remaining * cardRub(g.appid), 2)}</td></tr>`).join('')}</table></div>` : `<p class="mut" style="margin:0 0 10px">${a.dropsLeft == null ? (a.farmError ? 'Посчитать карточки не получилось — см. ошибку слева.' : 'Карточки ещё не считались.') : 'Невыбитых карточек нет.'}</p>`}
+${a.inv ? `<h3>Карточки в инвентаре</h3>${a.inv.n ? `<div class="wrap"><table><tr><th>Игра</th><th class="n">Карточек</th><th class="n">Стоят, ₽</th></tr>${Object.entries(a.inv.apps).map(([id, n]) => `<tr><td>${esc(names[id] || (marketData().sets[id] || [])[2] || 'игра ' + id)}</td><td class="n">${nf(n)}</td><td class="n">${cardRub(id) == null ? '?' : nf(n * cardRub(id), 2)}</td></tr>`).join('')}</table></div>` : '<p class="mut" style="margin:0 0 10px">Карточек в инвентаре нет.</p>'}` : a.invError ? `<p class="bad">Инвентарь прочитать не удалось: ${esc(a.invError)}</p>` : ''}
 <h3>Отслеживаемые игры</h3><div>${a.owned ? Object.entries(CFG.trackedApps).map(([id, n]) => badge(esc(n) + (a.owned.includes(+id) ? ' — есть' : ' — нет'), a.owned.includes(+id) ? 'ok' : '')).join('') : '<span class="mut">станет известно после проверки</span>'}</div>
 ${openList.length ? `<h3>Лоты на площадке</h3><div class="wrap"><table><tr><th>Игра</th><th class="n">Лотов</th><th class="n">Придёт</th></tr>${openList.map(([id, x]) => `<tr><td>${esc(names[id] || 'игра ' + id)}</td><td class="n">${nf(x.n)}</td><td class="n">${money(x.sum)}</td></tr>`).join('')}</table></div>` : ''}</div></div>
 
@@ -994,11 +1078,11 @@ ${TEST_DIALOG()}`, { live: true });
 
 function pageFarm() {
   const s = summary();
-  const games = Object.entries(s.games).sort((a, b) => b[1].cards - a[1].cards);
+  const games = Object.entries(s.games).sort((a, b) => (b[1].cards + (b[1].inv || 0)) * (cardRub(b[0]) || 0) - (a[1].cards + (a[1].inv || 0)) * (cardRub(a[0]) || 0) || b[1].cards - a[1].cards);
   const can = accounts.filter((a) => a.shared_secret && !a.limited && a.status !== 'error').length;
   return page('Фарм', '/farm', `<h1>Фарм карточек</h1>
 <p class="sub">Программа запускает игры на аккаунтах и ждёт, пока выпадут карточки. Без покупок и продаж — только выбивание.</p>
-<div class="cards">${card(`${nf(s.scanned)} из ${nf(can)}`, 'аккаунтов просмотрено')}${card(nf(s.withDrops), 'с невыбитыми карточками', s.withDrops ? 'ok' : '', '/accounts?f=drops')}${card(nf(s.dropsLeft), 'карточек осталось выбить', s.dropsLeft ? 'ok' : '')}${card(nf(s.cardsFarmed), 'выбито программой')}</div>
+<div class="cards">${card(`${nf(s.scanned)} из ${nf(can)}`, 'аккаунтов просмотрено')}${card(nf(s.dropsLeft), `карточек осталось выбить · ${nf(s.withDrops)} акк.`, s.dropsLeft ? 'ok' : '', '/accounts?f=drops&s=drops')}${card('≈ ' + money(s.dropsRub, 'RUB'), 'они стоят, если продать на площадке', s.dropsRub ? 'ok' : '')}${card(nf(s.invCards), `карточек уже лежит в инвентарях · ${nf(s.invAccounts)} акк.`, s.invCards ? 'ok' : '', '/accounts?f=inv&s=inv')}${card('≈ ' + money(s.invRub, 'RUB'), 'стоят карточки в инвентарях', s.invRub ? 'ok' : '')}${card(nf(s.cardsFarmed), 'выбито программой')}</div>
 
 <div class="cols" style="margin-top:14px">
 <form class="panel" onsubmit="post('/api/farm',{mode:'scan',limit:+this.limit.value});return false"><h3>1. Посчитать невыбитые карточки</h3>
@@ -1008,9 +1092,10 @@ function pageFarm() {
 <p class="mut" style="margin:0">По одной игре за раз, до последней карточки. Одновременно ${nf(CFG.farmConcurrency)} аккаунтов, игра без карточек дольше ${nf(CFG.maxHoursPerGame)} ч пропускается.</p>
 <div class="form">${limitField(10)}${jobBtn('Запустить фарм', 'pri', !can, 'Нет аккаунтов с maFile')}</div></form></div>
 
-<h2>Игры с невыбитыми карточками</h2>
-<div class="wrap">${games.length ? `<table><tr><th>Игра</th><th class="n">Аккаунтов</th><th class="n">Карточек осталось</th></tr>
-${games.map(([id, g]) => `<tr><td><a href="https://store.steampowered.com/app/${id}/" target="_blank" rel="noopener">${esc(g.name)}</a></td><td class="n">${nf(g.accounts)}</td><td class="n">${nf(g.cards)}</td></tr>`).join('')}</table>` : emptyBox(s.scanned ? 'Невыбитых карточек не осталось.' : 'Пока пусто — нажми «Посчитать».')}</div>
+<h2>Игры с карточками</h2>
+<p class="sub">Цена карточки — сколько придёт на кошелёк за одну штуку по базе наборов, уже без комиссии. Инвентарь читается тем же подсчётом, что и остаток.</p>
+<div class="wrap">${games.length ? `<table><tr><th>Игра</th><th class="n">Аккаунтов с остатком</th><th class="n">Осталось выбить</th><th class="n">Уже в инвентарях</th><th class="n">Карточка, ₽</th><th class="n">Всего стоит, ₽</th></tr>
+${games.map(([id, g]) => { const c = cardRub(id), nm = g.name || (marketData().sets[id] || [])[2] || 'игра ' + id; return `<tr><td><a href="https://store.steampowered.com/app/${id}/" target="_blank" rel="noopener">${esc(nm)}</a></td><td class="n">${nf(g.accounts)}</td><td class="n">${nf(g.cards)}</td><td class="n">${g.inv ? nf(g.inv) : ''}</td><td class="n">${c == null ? '<span class="mut" title="Набора нет в базе — обнови данные рынка">?</span>' : nf(c, 2)}</td><td class="n">${c == null ? '' : nf((g.cards + (g.inv || 0)) * c, 2)}</td></tr>`; }).join('')}</table>` : emptyBox(s.scanned ? 'Невыбитых карточек не осталось.' : 'Пока пусто — нажми «Посчитать».')}</div>
 ${running() ? '<p style="margin-top:12px"><a href="/ops">Что сейчас делает каждый аккаунт</a></p>' : ''}`, { live: true });
 }
 
@@ -1058,21 +1143,28 @@ ${days ? `<h2>По дням</h2><div class="wrap"><table><tr><th>День</th><t
 
 const LTYPE = { buy: ['покупка', 'warn'], sale: ['продажа', 'ok'], other: ['вне программы', ''] };
 const ledgerTable = (rows, withLogin) => `<table><tr><th>Когда</th>${withLogin ? '<th>Аккаунт</th>' : ''}<th class="n">Изменение</th><th class="n">Баланс после</th><th>Что</th><th>Почему</th></tr>
-${rows.map((e) => `<tr><td class="mut">${dt(e.at)}</td>${withLogin ? `<td>${accLink(e.login)}</td>` : ''}<td class="n ${e.d > 0 ? 'ok' : 'bad'}">${signed(e.d)}</td><td class="n">${e.bal == null ? '' : money(e.bal)}</td><td>${badge(LTYPE[e.type][0], LTYPE[e.type][1])}</td><td class="w">${esc(e.note)}</td></tr>`).join('')}</table>`;
+${rows.map((e) => `<tr><td class="mut">${dt(e.at)}</td>${withLogin ? `<td>${accLink(e.login)}</td>` : ''}<td class="n ${e.d > 0 ? 'ok' : 'bad'}">${signed(e.d, e.cur)}</td><td class="n">${e.bal == null ? '' : money(e.bal, e.cur)}</td><td>${badge(LTYPE[e.type][0], LTYPE[e.type][1])}</td><td class="w">${esc(e.note)}</td></tr>`).join('')}</table>`;
 function pageMoney(q) {
   const type = q.get('t') || '', find = (q.get('q') || '').trim().toLowerCase(), day = q.get('d') || '', per = 100;
   const s = summary(), today = dayKey();
   const tot = { buy: { all: 0, today: 0, n: 0 }, sale: { all: 0, today: 0, n: 0 }, other: { all: 0, today: 0, n: 0 } };
-  for (const e of ledger) { const x = tot[e.type]; x.all += e.d; x.n++; if (dayKey(e.at) === today) x.today += e.d; }
+  const rubOf = (e) => toRub(e.d, e.cur || 'RUB') || 0;                 // суммы по разным кошелькам складываем в рублях
+  for (const e of ledger) { const x = tot[e.type], r = rubOf(e); x.all += r; x.n++; if (dayKey(e.at) === today) x.today += r; }
   let list = ledger;
   if (type) list = list.filter((e) => e.type === type);
   if (find) list = list.filter((e) => e.login.toLowerCase().includes(find) || e.note.toLowerCase().includes(find));
   if (day === 'today') list = list.filter((e) => dayKey(e.at) === today);
   const pages = Math.max(1, Math.ceil(list.length / per)), pg = Math.min(pages, Math.max(1, +q.get('p') || 1)), rows = list.slice((pg - 1) * per, pg * per);
   const qs = (o) => '/money?' + new URLSearchParams(Object.entries({ t: type, q: find, d: day, ...o }).filter(([, v]) => v !== '' && v != null)).toString();
-  const sum = list.reduce((n, e) => n + e.d, 0);
+  const sum = list.reduce((n, e) => n + rubOf(e), 0);
   const top = accounts.filter((a) => a.wallet && a.wallet.balance > 0).sort((a, b) => b.wallet.balance - a.wallet.balance).slice(0, 10);
-  const wallets = Object.entries(s.wallet).map(([c, v]) => card(money(v, c), `сейчас на кошельках · ${nf(s.withBalance)} акк.`, '', '/accounts?f=money')).join('') || card(money(0), 'сейчас на кошельках');
+  const wallets = (() => {
+    const parts = Object.entries(s.wallet).sort((x, y) => (toRub(y[1], y[0]) || 0) - (toRub(x[1], x[0]) || 0));
+    const other = parts.filter(([c]) => c !== 'RUB');
+    const note = other.length ? ' · ' + parts.slice(0, 4).map(([c, v]) => money(v, c)).join(' + ') + (parts.length > 4 ? ' …' : '') : '';
+    const approx = other.some(([c]) => !fxExact(c));
+    return card(`${other.length ? '≈ ' : ''}${money(s.walletRub, 'RUB')}`, `сейчас на кошельках, в рублях · ${nf(s.withBalance)} акк.${note}${s.walletNoRate ? ` · без курса ${nf(s.walletNoRate)} акк.` : ''}${approx ? ' · часть по запасному курсу' : ''}`, '', '/accounts?f=money&s=money');
+  })();
   return page('Деньги', '/money', `<h1>Деньги</h1>
 <p class="sub">Сколько лежит на кошельках и каждое изменение баланса: когда, на каком аккаунте, на сколько и почему.</p>
 <div class="cards">${wallets}${card(money(-tot.buy.all), `потрачено на покупки · сегодня ${money(-tot.buy.today)}`, tot.buy.all ? 'warn' : '', qs({ t: 'buy', p: '' }))}
