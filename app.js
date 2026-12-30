@@ -358,6 +358,7 @@ function checkAccount(acc, useToken = true) {
           out.gamesCount = apps.length;
           const have = new Set(apps.map((x) => Number(x.appid)));
           out.owned = Object.keys(CFG.trackedApps).map(Number).filter((id) => have.has(id));
+          out.apps = [...have].slice(0, 400);                 // все игры аккаунта — чтобы не покупать набор туда, где он уже есть
         } catch (e) { out.gamesError = ERES(e); }
         finish(null);
       }, 4000);
@@ -375,7 +376,7 @@ function fakeCheck(acc) { // для проверки интерфейса без
       // временный сбой зависит от прокси: через другой адрес может пройти
       if (kind === 'InvalidPassword' || crypto.createHash('md5').update(acc.login + acc.proxy).digest()[0] < 150) return r({ ok: false, error: kind }); }
     r({ ok: true, data: { steamid: (76561197960265728n + BigInt(h.readUInt32BE(2))).toString(), wallet: { has: true, currency: h[6] < 110 ? 'IDR' : 'RUB', balance: acc.balSeen && acc.wallet ? acc.wallet.balance : h[3] < 90 ? 0 : ((h[4] % 60) + h[5] / 100) * (h[6] < 110 ? 25 : 1) },
-      limited: h[6] < 8, communityBanned: false, locked: false, vac: [730], gamesCount: 1 + (h[7] % 4), owned: h[8] < 235 ? [357070] : [], country: 'RU', emailValidated: true } });
+      limited: h[6] < 8, communityBanned: false, locked: false, vac: [730], gamesCount: 1 + (h[7] % 4), owned: h[8] < 235 ? [357070] : [], apps: [...(h[8] < 235 ? [357070] : []), ...(h[9] < 25 ? [515570, 640380, 444940, 586350] : h[9] < 50 ? [515570] : [])], country: 'RU', emailValidated: true } });
   }, 60 + Math.random() * 120));
 }
 function applyResult(acc, res) {
@@ -385,6 +386,7 @@ function applyResult(acc, res) {
   if (d.wallet) noteBalance(acc, d.wallet.balance);
   Object.assign(acc, { status: 'ok', error: '', steamid: d.steamid, wallet: d.wallet || null, limited: d.limited, communityBanned: d.communityBanned, locked: d.locked,
     vac: d.vac, gamesCount: d.gamesCount, owned: d.owned || [], country: d.country, emailValidated: d.emailValidated });
+  if (d.apps) { acc.apps = d.apps; acc.appsAt = Date.now(); } else if (process.env.FARM_FAKE) { acc.apps = d.owned || []; acc.appsAt = Date.now(); }
   if (d.refreshToken) acc.refreshToken = d.refreshToken;
 }
 
@@ -580,13 +582,27 @@ function hotList() {
   const owned = Object.entries(s.games).map(([id, g]) => ({ kind: 'owned', name: g.name, price: 0, appids: [Number(id)], games: 1, accountsWith: g.accounts, cards: g.cards })).sort((a, b) => b.cards - a.cards);
   return { owned, buy: out.slice(0, 40), marketAt: d ? d.updated : 0 };
 }
+/** по аккаунтам с подходящим кошельком: у скольких игры набора уже есть */
+function ownStats(item) {
+  const cur = item.cur || CFG.walletCurrency, ids = (item.appids || []).map(Number), o = { all: 0, part: 0, none: 0, unknown: 0 };
+  for (const a of accounts) {
+    if (a.status !== 'ok' || !a.wallet || a.wallet.currency !== cur || a.wallet.balance < item.price * 1.02) continue;
+    if (!a.apps) { o.unknown++; continue; }
+    const n = ids.filter((id) => a.apps.includes(id)).length;
+    if (n === ids.length && n) o.all++; else if (n) o.part++; else o.none++;
+  }
+  return o;
+}
+const ownLine = (item) => { const o = ownStats(item), tot = o.all + o.part + o.none + o.unknown; if (!tot) return ''; return `Из ${nf(tot)} аккаунтов с деньгами на этот набор: ни одной игры набора нет у <b>${nf(o.none)}</b>${o.part ? `, часть уже есть у ${nf(o.part)} (карточек будет меньше)` : ''}${o.all ? `, все игры уже есть у <span class="bad">${nf(o.all)}</span> — им покупка не предлагается` : ''}${o.unknown ? `, список игр ещё не читали у <span class="warn">${nf(o.unknown)}</span> — он обновится при проверке аккаунтов, а перед покупкой программа сверит его сама` : ''}.`; };
 const inRunningTest = () => new Set(tests.filter((t) => t.status === 'идёт').flatMap((t) => t.logins));
 function eligible(item) {
   const busy = inRunningTest();
   const base = accounts.filter((a) => a.status === 'ok' && !a.limited && a.shared_secret && a.identity_secret && !busy.has(a.login));
   if (item.kind === 'owned') return base.filter((a) => (a.drops || []).some((g) => item.appids.includes(g.appid) && g.remaining > 0));
-  const cur = item.cur || CFG.walletCurrency;
-  return base.filter((a) => a.wallet && a.wallet.currency === cur && a.wallet.balance >= item.price * 1.02);
+  const cur = item.cur || CFG.walletCurrency, ids = (item.appids || []).map(Number);
+  const has = (a) => (a.apps ? ids.filter((id) => a.apps.includes(id)).length : -1);     // сколько игр набора уже на аккаунте; -1 — список игр ещё не читали
+  return base.filter((a) => a.wallet && a.wallet.currency === cur && a.wallet.balance >= item.price * 1.02 && !(ids.length && has(a) === ids.length))
+    .sort((x, y) => { const hx = has(x), hy = has(y); return (hx < 0 ? ids.length + 0.5 : hx) - (hy < 0 ? ids.length + 0.5 : hy); });
 }
 function startTest(item, count) {
   if (job && !job.finishedAt) return { error: 'Уже идёт задание — дождись его окончания' };
@@ -617,6 +633,16 @@ async function testWorker(t, acc, me) {
     const bal = () => (s.user.wallet ? s.user.wallet.balance : null);
     res.balStart = bal(); noteBalance(acc, res.balStart);
     if (t.kind === 'sub') {
+      // перед покупкой сверяем вживую, нет ли игр набора на аккаунте: за уже купленное Steam деньги возьмёт, а карточек не даст
+      state('сверка игр');
+      try {
+        const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false });
+        const have = new Set(((r && r.apps) || []).map((x) => Number(x.appid)));
+        acc.apps = [...have].slice(0, 400); acc.appsAt = Date.now();
+        const got = t.appids.filter((id) => have.has(Number(id))).length;
+        if (got === t.appids.length && got) { res.step = 'пропущен'; res.note = 'все игры набора уже есть на аккаунте — покупка не нужна'; saveTests(); return true; }
+        if (got) res.note = `на аккаунте уже есть ${got} из ${t.appids.length} игр набора — карточек будет меньше`;
+      } catch (e) { res.note = 'список игр аккаунта получить не удалось — покупаю без сверки'; }
       state('покупка');
       const buy = () => ops.buyPackage(s, acc, t.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(t.price * 100 * (1 + CFG.maxOverpayPct / 100)) });
       let b;
@@ -1121,7 +1147,7 @@ ${myTests.map((t) => { const r = t.results[a.login]; return `<tr><td>${esc(t.nam
 <h2>Последние операции</h2>
 <div class="wrap">${(a.history || []).length ? `<table><tr><th>Когда</th><th>Операция</th><th>Итог</th></tr>${a.history.map((h) => `<tr><td class="mut">${dt(h.at)}</td><td>${esc(h.op)}</td><td class="w">${h.ok ? badge('успешно', 'ok') + (h.note ? `<span class="mut">${esc(h.note)}</span>` : '') : badge('ошибка', 'bad') + `<span class="bad">${esc(h.note)}</span>`}</td></tr>`).join('')}</table>` : emptyBox('С этим аккаунтом программа ещё ничего не делала.')}</div>`, { live: true });
 }
-const stepBadge = (s) => badge(esc(s), s === 'готово' ? 'ok' : s === 'ошибка' ? 'bad' : s === 'остановлен' ? 'warn' : '');
+const stepBadge = (s) => badge(esc(s), s === 'готово' ? 'ok' : s === 'ошибка' ? 'bad' : s === 'остановлен' || s === 'пропущен' ? 'warn' : '');
 
 function pageTests() {
   const hot = hotList(), s = summary();
@@ -1142,7 +1168,7 @@ ${o.done ? cell(signed(o.expectedProfit / o.done), 'на один аккаунт
 ${!run && o.listed ? `<form class="form" onsubmit="post('/api/test/refresh',{id:'${t.id}'});return false">${jobBtn('Обновить отчёт', '')}<span class="mut" style="padding-bottom:8px">перечитать кошельки и увидеть, сколько уже продалось${t.reportAt ? ' · обновлён ' + ago(t.reportAt) : ''}</span></form>` : ''}
 <details id="t${t.id}"><summary>По аккаунтам (${nf(res.length)})</summary><div class="wrap"><table><tr><th>Аккаунт</th><th>Шаг</th><th class="n">Потрачено</th><th class="n">Выбито</th><th class="n">Выставлено</th><th class="n">Придёт</th><th class="n">Получено</th><th>Ошибка</th></tr>
 ${res.sort((x, y) => (y[1].step === 'ошибка') - (x[1].step === 'ошибка')).slice(0, 300).map(([l, r]) => `<tr><td>${accLink(l)}</td><td>${stepBadge(r.step)}</td><td class="n">${r.spent ? money(r.spent, r.cur) : ''}</td><td class="n">${r.dropped || ''}</td><td class="n">${r.listed || ''}</td><td class="n">${r.expected ? money(r.expected, r.cur) : ''}</td>
-<td class="n">${r.balNow != null && r.balStart != null ? money(r.balNow - r.balStart + (r.spent || 0), r.cur) : ''}</td><td class="w bad">${esc(r.error)}${errHint(r.error) ? `<div class="mut">${esc(errHint(r.error))}</div>` : ''}</td></tr>`).join('')}</table></div>${res.length > 300 ? '<p class="mut">Показаны первые 300, сначала с ошибкой.</p>' : ''}</details></div>`;
+<td class="n">${r.balNow != null && r.balStart != null ? money(r.balNow - r.balStart + (r.spent || 0), r.cur) : ''}</td><td class="w"><span class="bad">${esc(r.error)}</span>${errHint(r.error) ? `<div class="mut">${esc(errHint(r.error))}</div>` : ''}${r.note ? `<div class="mut">${esc(r.note)}</div>` : ''}</td></tr>`).join('')}</table></div>${res.length > 300 ? '<p class="mut">Показаны первые 300, сначала с ошибкой.</p>' : ''}</details></div>`;
   }).join('');
   return page('Тесты', '/tests', `<h1>Тесты</h1>
 <p class="sub">Выбери игру и нажми «Запустить…» — в окне укажешь число аккаунтов и что делать с карточками. Программа купит, выбьет карточки, выставит их по текущей минимальной цене и покажет отчёт.</p>
@@ -1655,9 +1681,9 @@ function regionPanel() {
     if (rg.local == null || rate == null) return `<td class="mut">${esc(rg.note || 'курс неизвестен')}</td>`;
     const rub = rg.local * rate, profit = p.rev - rub, diff = ru ? 0 : Math.round((rub / p.price - 1) * 100);
     const it = { kind: 'sub', subid: p.id, name: ru ? p.name : `${p.name} · ${cur}`, price: rg.local, cur, disc: rg.disc, appids: p.appids, games: p.cardGames, rev: r2(p.rev / rate), profit: r2(profit / rate) };
-    const n = eligible(it).length;
+    const n = eligible(it).length, os = ownStats(it);
     return `<td><div>${money(rg.local, cur)}${ru ? '' : ` <span class="mut">≈ ${nf(rub, 2)} ₽</span> <span class="${diff < -3 ? 'ok' : diff > 3 ? 'bad' : 'mut'}">${diff > 0 ? '+' : ''}${diff}%</span>`}</div>
-<div class="${profit > 0 ? 'ok' : 'bad'}" style="font-size:12px">на кошельке ${signed(profit)}</div><div style="margin-top:4px"><span class="mut" style="font-size:12px">могут купить: ${nf(n)}</span> ${n ? startBtn(it, n, 'Тест…') : ''}</div></td>`;
+<div class="${profit > 0 ? 'ok' : 'bad'}" style="font-size:12px">на кошельке ${signed(profit)}</div><div style="margin-top:4px"><span class="mut" style="font-size:12px" title="Аккаунты с деньгами на набор, у которых ещё не все его игры">могут купить: ${nf(n)}${os.all ? ` · <span class="bad" title="У этих аккаунтов все игры набора уже есть">уже есть у ${nf(os.all)}</span>` : ''}${os.unknown ? ` · <span class="warn" title="Список игр этих аккаунтов ещё не читали">не сверено ${nf(os.unknown)}</span>` : ''}</span> ${n ? startBtn(it, n, 'Тест…') : ''}</div></td>`;
   };
   const best = (p) => Math.max(...['RUB', ...curs].map((c) => { const rg = c === 'RUB' ? { local: p.price } : p.regions[c], rate = fxRate(c); return rg && rg.local != null && rate ? p.rev - rg.local * rate : -1e9; }));
   const rows = packs.slice().sort((a, b) => best(b) - best(a)).slice(0, 20);
@@ -1764,6 +1790,8 @@ ${card(signed(e.total), `итого на ${nf(e.N)} аккаунтов`, e.total
 ${card(b.capAcc == null ? '—' : nf(b.capAcc), `аккаунтов держит путь «${CH[b.id]}»`, b.over ? 'warn' : '')}</div>
 <form class="form" method="get" action="/deal"><input type="hidden" name="k" value="${esc(key)}">${field('Считать для аккаунтов', `<input name="n" type="number" min="1" value="${N}">`)}<button>Пересчитать</button>
 ${it.test ? startBtn(it.test, nEl, 'Запустить тест…') : ''}${it.link ? `<a href="${esc(it.link)}" target="_blank" rel="noopener" style="padding-bottom:8px">${it.type === 'key' ? 'страница у оптовика' : 'страница в Steam'}</a>` : ''}</form>
+
+${it.test && it.test.kind === 'sub' && ownLine(it.test) ? `<p class="sub" style="margin-top:10px">${ownLine(it.test)}</p>` : ''}
 
 <h2>Куда сливать</h2>
 <div class="wrap"><table><tr><th>Путь</th><th>Как это идёт</th><th class="n">Выручка на акк.</th><th class="n">Прибыль по плану</th><th class="n">С учётом сбоев</th><th class="n">Шанс</th><th class="n">Держит аккаунтов</th><th class="n">Срок</th></tr>
