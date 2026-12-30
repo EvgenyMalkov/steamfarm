@@ -399,7 +399,7 @@ let job = null; // {type, total, done, ok, fail, startedAt, stop, finishedAt, co
  */
 // временные сбои: Steam или прокси не ответили. Такие аккаунты в конце задания прогоняются ещё раз через другой прокси
 const TRANSIENT = /timeout|timed out|ECONN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|socket|proxy|RateLimit|Throttle|ServiceUnavailable|TryAnotherCM|NoConnection|Busy|aborted|HTTP 5\d\d|HTTP 429|нет ответа|не прислал/i;
-const PERMANENT = /нет maFile|InvalidPassword|AccountDisabled|Banned|Suspended|TwoFactor|AccountLogonDenied|AccountLoginDenied(?!Throttle)/i;
+const PERMANENT = /нет maFile|профиль сообщества не настроен|InvalidPassword|AccountDisabled|Banned|Suspended|TwoFactor|AccountLogonDenied|AccountLoginDenied(?!Throttle)/i;
 const isTransient = (e) => TRANSIENT.test(String(e || '')) && !PERMANENT.test(String(e || ''));
 /** другой прокси для повторной попытки: случайный адрес из списка, а у шлюза с номером сессии — новый номер */
 function otherProxy(acc) {

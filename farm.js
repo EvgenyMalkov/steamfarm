@@ -68,11 +68,24 @@ function parseBadges(html) {
 /** Сколько карточек осталось выбить на аккаунте — по всем страницам значков */
 async function fetchDrops(steamid, cookie, proxy) {
   const all = [];
-  let pages = 1;
+  let pages = 1, base = '';
   for (let p = 1; p <= pages && p <= 20; p++) {
-    const r = await httpGet(`https://steamcommunity.com/profiles/${steamid}/badges/?l=english&p=${p}`, { cookie, proxy });
-    if (r.status === 302 && /login/i.test(r.location)) throw new Error('веб-сессия не принята (перенаправило на вход)');
-    if (r.status !== 200) throw new Error('значки: HTTP ' + r.status);
+    // Steam часто отвечает перенаправлением: на адрес с именем профиля (/id/имя/badges) — идём следом, но только внутри steamcommunity.com
+    let url = `${base || `https://steamcommunity.com/profiles/${steamid}`}/badges/?l=english&p=${p}`, r = null;
+    for (let hop = 0; hop < 4; hop++) {
+      r = await httpGet(url, { cookie, proxy });
+      if (![301, 302, 303, 307].includes(r.status) || !r.location) break;
+      const to = new URL(r.location, url);
+      if (/\/login/i.test(to.pathname)) throw new Error('веб-сессия не принята (перенаправило на вход)');
+      if (to.hostname !== 'steamcommunity.com') throw new Error('значки: перенаправило на чужой адрес ' + to.hostname);
+      const where = to.pathname.replace(/\d{17}/, '…').slice(0, 60);
+      if (!/\/badges\/?$/i.test(to.pathname)) throw new Error(/\/edit|welcome|setup/i.test(to.pathname) ? `профиль сообщества не настроен (перенаправило на ${where})` : `значки: перенаправило на ${where}`);
+      base = to.origin + to.pathname.replace(/\/badges\/?$/i, '');            // запоминаем настоящий адрес профиля для следующих страниц
+      if (!to.searchParams.has('l')) to.searchParams.set('l', 'english');
+      if (!to.searchParams.has('p')) to.searchParams.set('p', String(p));
+      url = to.toString();
+    }
+    if (r.status !== 200) throw new Error('значки: HTTP ' + r.status + (r.location ? ' → ' + String(r.location).replace(/\d{17}/, '…').slice(0, 70) : ''));
     const parsed = parseBadges(r.body);
     if (p === 1 && !parsed.looksLikeBadges) throw new Error('страница значков не распознана');
     all.push(...parsed.games);
