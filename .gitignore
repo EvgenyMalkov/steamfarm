@@ -7,3 +7,4 @@ farm.config.json
 config.json
 *.zip
 *.tgz
+run.log
