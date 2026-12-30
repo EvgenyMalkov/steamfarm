@@ -1366,7 +1366,7 @@ function marketProgress() {
   const st = watcher.status ? watcher.status() : { running: marketRunning };
   if (!marketRunning && !st.running) return '';
   const pct = Math.round(((st.step || 0) - 0.5) / (st.steps || 8) * 100);
-  return `<div class="panel"><div><b>Идёт сбор данных</b> — шаг ${st.step || 1} из ${st.steps || 8}: ${esc(st.stage || 'начало')}</div><div class="bar"><i style="width:${Math.max(3, pct)}%"></i></div>
+  return `<div class="panel"><div><b>Идёт сбор данных</b> — шаг ${st.step || 1} из ${st.steps || 8}: ${esc(st.stage || 'начало')}${st.detail ? ` · <span class="mut">${esc(st.detail)}</span>` : ''}</div><div class="bar"><i style="width:${Math.max(3, pct)}%"></i></div>
 <div class="mut">${st.startedAt ? 'идёт ' + dur(Date.now() - st.startedAt) + ' · ' : ''}первый сбор занимает 25–30 минут, следующие быстрее. Страницу можно закрыть — сбор продолжится, список появится сам.</div></div><script>setTimeout(function(){if(!dirty)location.reload()},15000)</script>`;
 }
 function ratesPanel(R, d) {

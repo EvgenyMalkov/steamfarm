@@ -445,6 +445,7 @@ async function loadDeals(st, sce) {
       st.prices[id] = { p: rub, d: po ? po.discount_percent : 0, at: now() };   // p == null: бесплатная, снята с продажи или недоступна в регионе
       got++;
     }
+    detail(`цены игр: ${Math.min(i + 50, need.length)} из ${need.length}`);
     if ((i / 50) % 40 === 39) { saveState(st); log(`  цены Steam: ${i + 50}/${need.length}`); }
     await pace(1700);
   }
@@ -468,7 +469,9 @@ async function loadDeals(st, sce) {
   const cand = games.slice().sort((a, b) => b.rev / b.price - a.rev / a.price).slice(0, 500);
   for (const g of games) if (g.disc >= 75 && cand.length < 900 && !cand.includes(g)) cand.push(g);
   const top = cand.filter((g) => !st.appPkgs[g.appid] || now() - st.appPkgs[g.appid].at > 3 * DAY).slice(0, CFG.packageChecksPerRun);
+  let topN = 0;
   for (const g of top) {
+    detail(`в какие наборы входят игры: ${++topN} из ${top.length}`);
     const j = await get(`https://store.steampowered.com/api/appdetails?appids=${g.appid}&cc=${cc}`, { json: true });
     const d = j && j[g.appid] && j[g.appid].success ? j[g.appid].data : null;
     if (!j) { await sleep(3000); continue; }
@@ -479,9 +482,11 @@ async function loadDeals(st, sce) {
   }
   const pkgIds = new Set((CFG.watchPackages || []).map(Number));          // свои наборы — первыми и всегда
   for (const g of cand) for (const id of (st.appPkgs[g.appid] ? st.appPkgs[g.appid].ids : [])) pkgIds.add(id);
-  let pkgOk = 0;
+  let pkgOk = 0, pkgN = 0;
+  const pkgTodo = [...pkgIds].filter((id) => !(st.pkgs[id] && now() - st.pkgs[id].at < DAY)).length;
   for (const id of pkgIds) {
     if (st.pkgs[id] && now() - st.pkgs[id].at < DAY) continue;
+    detail(`цены наборов: ${++pkgN} из ${pkgTodo}`);
     const j = await get(`https://store.steampowered.com/api/packagedetails?packageids=${id}&cc=${cc}`, { json: true });
     const d = j && j[id] && j[id].success ? j[id].data : null;
     if (j) { st.pkgs[id] = { at: now(), name: d ? d.name : null, apps: d ? (d.apps || []).map((a) => Number(a.id)) : [], final: d && d.price ? d.price.final : null, cur: d && d.price ? d.price.currency : null, disc: d && d.price ? d.price.discount_percent : 0 }; pkgOk++; }
@@ -593,8 +598,9 @@ ${Object.entries(sources).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="${v.
 
 // ============ ПРОХОД ============
 let running = false;
-const progress = { stage: '', step: 0, steps: 8, startedAt: 0, finishedAt: 0, error: '' };
-const stage = (n, t) => { progress.step = n; progress.stage = t; };
+const progress = { stage: '', detail: '', step: 0, steps: 8, startedAt: 0, finishedAt: 0, error: '' };
+const stage = (n, t) => { progress.step = n; progress.stage = t; progress.detail = ''; };
+const detail = (t) => { progress.detail = t; };
 /** что сейчас делает сбор данных — для панели */
 function status() { return { running, ...progress }; }
 /** курсы ботов: «5/10 Sets/Key» — первое число бот продаёт, второе скупает */
