@@ -851,7 +851,7 @@ function startCollect(tradeUrl, appid, limit) {
 function cardRub(appid) {
   const { sets, sane } = marketData(), v = sets[appid];
   if (!v || !v[0]) return null;
-  const l = liquidity[appid];
+  const l = liqAll()[appid];                                     // свой замер, а без него — настоящие продажи за 30 дней
   const buyer = l && l.avgLow ? l.avgLow : Math.min(v[1] / v[0], sane ? sane.cap : Infinity);   // без замера не верим ценам мёртвых игр
   return model.sellerGets(Math.round(buyer * 100)) / 100;
 }
@@ -1254,6 +1254,14 @@ function pageMoney(q) {
 ${card(money(tot.sale.all), `получено с продаж · сегодня ${money(tot.sale.today)}`, tot.sale.all ? 'ok' : '', qs({ t: 'sale', p: '' }))}
 ${card(signed(tot.sale.all + tot.buy.all), 'продажи минус покупки', tot.sale.all + tot.buy.all >= 0 ? 'ok' : 'bad')}
 ${card(signed(tot.other.all), `изменения вне программы · ${nf(tot.other.n)}`, '', qs({ t: 'other', p: '' }))}</div>
+
+<h2>Всё, что есть на аккаунтах</h2>
+<p class="sub">Три разные суммы: деньги уже лежат, карточки в инвентаре надо продать, а невыбитые — сначала выбить. Карточки оценены по тому, что получит продавец после комиссии; цена — из замеров и настоящих продаж за 30 дней, а где их нет — из базы наборов.</p>
+<div class="cards">${card(money(s.walletRub, 'RUB'), `1. деньги на кошельках · ${nf(s.withBalance)} акк.`, '', '/accounts?f=money&s=money')}
+${card(s.scanned ? money(s.invRub, 'RUB') : '—', s.scanned ? `2. карточки в инвентаре · ${nf(s.invCards)} шт. на ${nf(s.invAccounts)} акк.` : '2. карточки в инвентаре · ещё не считались', '', '/accounts?s=inv')}
+${card(s.scanned ? money(s.dropsRub, 'RUB') : '—', s.scanned ? `3. ещё можно выбить · ${nf(s.dropsLeft)} карточек на ${nf(s.withDrops)} акк.` : '3. ещё можно выбить · ещё не считались', '', '/farm')}
+${card((s.scanned ? '' : '≥ ') + money(s.walletRub + s.invRub + s.dropsRub, 'RUB'), 'всего: деньги + карточки', 'ok')}</div>
+${s.scanned < s.ok ? `<p class="${s.scanned ? 'mut' : 'warn'}" style="margin:8px 0 0">Карточки посчитаны на ${nf(s.scanned)} из ${nf(s.ok)} рабочих аккаунтов${s.scanned ? ' — суммы 2 и 3 неполные' : ''}. Чтобы посчитать: вкладка <a href="/farm">«Фарм»</a> → «1. Посчитать невыбитые карточки» → «Посчитать».</p>` : ''}
 
 <h2>Как распределены балансы</h2>
 <p class="sub">Сколько аккаунтов в каждой «весовой категории» и сколько там денег. Нужно, чтобы понять, какую часть реально достать: с балансом меньше минимальной цены лота на площадке (около 3 ₽) купить нельзя ничего.</p>
