@@ -29,7 +29,7 @@ function renderJob(j) {
   if (!run) return;
   var pct = j.total ? Math.round(j.done / j.total * 100) : 0;
   $('.t', el).textContent = j.type + (j.stop ? ' — останавливается…' : '');
-  $('.d', el).textContent = fmt(j.done) + ' из ' + fmt(j.total) + ' · в работе ' + j.active + (j.fail ? ' · с ошибкой ' + fmt(j.fail) : '') + (j.dropped ? ' · выбито карточек ' + fmt(j.dropped) : '') + (j.eta != null ? ' · осталось ~' + (j.eta < 1 ? 'меньше минуты' : fmt(j.eta) + ' мин') : '');
+  $('.d', el).textContent = fmt(j.done) + ' из ' + fmt(j.total) + ' · в работе ' + j.active + (j.fail ? ' · с ошибкой ' + fmt(j.fail) : '') + (j.retried ? ' · повторов ' + fmt(j.retried) + ', помогло ' + fmt(j.fixed) : '') + (j.dropped ? ' · выбито карточек ' + fmt(j.dropped) : '') + (j.eta != null ? ' · осталось ~' + (j.eta < 1 ? 'меньше минуты' : fmt(j.eta) + ' мин') : '');
   $('.bar i', el).style.width = pct + '%';
   $('.stop', el).style.display = j.stop ? 'none' : '';
 }

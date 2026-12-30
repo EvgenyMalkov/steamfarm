@@ -65,6 +65,7 @@ const DEFAULTS = {
   updateRepo: 'EvgenyMalkov/steamfarm',   // откуда программа берёт свои обновления (репозиторий GitHub)
   updateBranch: 'main',
   updateToken: '',          // ключ на чтение — нужен, только если репозиторий закрытый
+  retryRounds: 2,           // сколько раз в конце задания повторять аккаунты, у которых Steam или прокси не ответили (каждый раз через другой прокси)
   marketUseProxies: 1,      // запросы рынка к Steam пускать через загруженные прокси (1 — да, 0 — напрямую)
   marketEveryHours: 6,      // как часто программа сама обновляет данные рынка (0 — только по кнопке)
   salesSyncEveryHours: 6,   // как часто программа сама обходит аккаунты с лотами и считает продажи (0 — только по кнопке)
@@ -338,7 +339,9 @@ function checkAccount(acc, useToken = true) {
 function fakeCheck(acc) { // для проверки интерфейса без сети: FARM_FAKE=1 node app.js
   return new Promise((r) => setTimeout(() => {
     const h = crypto.createHash('md5').update(acc.login).digest();
-    if (h[0] < 20) return r({ ok: false, error: ['InvalidPassword', 'RateLimitExceeded', 'timeout'][h[1] % 3] });
+    if (h[0] < 20) { const kind = ['InvalidPassword', 'RateLimitExceeded', 'timeout'][h[1] % 3];
+      // временный сбой зависит от прокси: через другой адрес может пройти
+      if (kind === 'InvalidPassword' || crypto.createHash('md5').update(acc.login + acc.proxy).digest()[0] < 150) return r({ ok: false, error: kind }); }
     r({ ok: true, data: { steamid: (76561197960265728n + BigInt(h.readUInt32BE(2))).toString(), wallet: { has: true, currency: h[6] < 110 ? 'IDR' : 'RUB', balance: acc.balSeen && acc.wallet ? acc.wallet.balance : h[3] < 90 ? 0 : ((h[4] % 60) + h[5] / 100) * (h[6] < 110 ? 25 : 1) },
       limited: h[6] < 8, communityBanned: false, locked: false, vac: [730], gamesCount: 1 + (h[7] % 4), owned: h[8] < 235 ? [357070] : [], country: 'RU', emailValidated: true } });
   }, 60 + Math.random() * 120));
@@ -363,33 +366,67 @@ let job = null; // {type, total, done, ok, fail, startedAt, stop, finishedAt, co
  * Общий исполнитель: раздаёт аккаунты работникам, следит, чтобы через один прокси
  * шло не больше perProxy аккаунтов сразу и входы не шли чаще, чем раз в perProxyDelaySec.
  */
-function runJob({ type, list, conc, perProxy, worker }) {
+// временные сбои: Steam или прокси не ответили. Такие аккаунты в конце задания прогоняются ещё раз через другой прокси
+const TRANSIENT = /timeout|timed out|ECONN|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|socket|proxy|RateLimit|Throttle|ServiceUnavailable|TryAnotherCM|NoConnection|Busy|aborted|HTTP 5\d\d|HTTP 429|нет ответа|не прислал/i;
+const PERMANENT = /нет maFile|InvalidPassword|AccountDisabled|Banned|Suspended|TwoFactor|AccountLogonDenied|AccountLoginDenied(?!Throttle)/i;
+const isTransient = (e) => TRANSIENT.test(String(e || '')) && !PERMANENT.test(String(e || ''));
+/** другой прокси для повторной попытки: случайный адрес из списка, а у шлюза с номером сессии — новый номер */
+function otherProxy(acc) {
+  if (acc.proxyBase && isTemplate(acc.proxyBase)) return withSession(acc.proxyBase, 200000 + Math.floor(Math.random() * 700000));
+  const pool = proxies.filter((p) => p !== acc.proxy);
+  return pool.length ? pool[Math.floor(Math.random() * pool.length)] : acc.proxy;
+}
+function runJob({ type, list, conc, perProxy, worker, retry = true }) {
   if (job && !job.finishedAt) return { error: 'Уже идёт задание' };
   if (!list.length) return { error: 'Нет аккаунтов под это условие' };
   const slots = proxies.length ? proxies.length * perProxy : perProxy;
   conc = Math.max(1, Math.min(conc, slots));
-  const me = job = { id: Date.now().toString(36), type, total: list.length, done: 0, ok: 0, fail: 0, startedAt: Date.now(), stop: false, finishedAt: 0, conc, active: new Map(), dropped: 0, errors: {}, errList: [] };
+  const rounds = retry ? Math.max(0, Math.min(5, CFG.retryRounds | 0)) : 0;
+  const me = job = { id: Date.now().toString(36), type, total: list.length, done: 0, ok: 0, fail: 0, retried: 0, fixed: 0, startedAt: Date.now(), stop: false, finishedAt: 0, conc, active: new Map(), dropped: 0, errors: {}, errList: [] };
+  const tries = new Map(), orig = new Map(), notBefore = new Map();     // сколько раз пробовали, исходный прокси, когда можно повторить
   const bad = (acc, e) => { me.fail++; const m = shortErr(e); me.errors[m] = (me.errors[m] || 0) + 1; if (me.errList.length < 60) me.errList.push({ login: acc.login, error: m }); hist(acc, type, false, m); };
   log(`${type}: ${list.length} аккаунтов, одновременно ${conc}` + (proxies.length ? '' : ' (прокси нет — всё идёт с одного адреса)'));
   const pending = list.slice();
   const busy = new Map(), lastStart = new Map();
   let active = 0;
+  /** итог попытки: true — закончили с аккаунтом, false — поставили в конец очереди на повтор */
+  const settle = (acc, ok, err) => {
+    const n = tries.get(acc.login) || 0;
+    if (ok) {
+      if (n) { me.fixed++; hist(acc, type, true); acc.history[0].note = `со ${n + 1}-й попытки, через другой прокси`; } else hist(acc, type, true);
+      me.ok++; return true;
+    }
+    if (n < rounds && !me.stop && isTransient(err)) {
+      tries.set(acc.login, n + 1); me.retried++;
+      if (!orig.has(acc.login)) orig.set(acc.login, { proxy: acc.proxy, base: acc.proxyBase });
+      const p = otherProxy(acc);
+      if (p !== acc.proxy) { acc.proxy = p; if (!(acc.proxyBase && isTemplate(acc.proxyBase))) delete acc.proxyBase; }
+      notBefore.set(acc.login, Date.now() + (process.env.FARM_FAKE ? 300 : 20000));
+      pending.push(acc);                                  // в конец очереди: сначала проходят остальные
+      return false;
+    }
+    if (orig.has(acc.login)) { const o = orig.get(acc.login); acc.proxy = o.proxy; if (o.base) acc.proxyBase = o.base; else delete acc.proxyBase; }   // не помогло — возвращаем прежний прокси
+    bad(acc, err);
+    return true;
+  };
   const pump = () => {
     if (me.stop) pending.length = 0;
     while (active < conc && pending.length) {
-      const idx = pending.findIndex((a) => { const k = a.proxy || 'direct'; return (busy.get(k) || 0) < perProxy && Date.now() - (lastStart.get(k) || 0) >= CFG.perProxyDelaySec * 1000; });
+      const now = Date.now();
+      const idx = pending.findIndex((a) => { const k = a.proxy || 'direct'; return (busy.get(k) || 0) < perProxy && now - (lastStart.get(k) || 0) >= CFG.perProxyDelaySec * 1000 && (notBefore.get(a.login) || 0) <= now; });
       if (idx < 0) break;
       const acc = pending.splice(idx, 1)[0], k = acc.proxy || 'direct';
       busy.set(k, (busy.get(k) || 0) + 1); lastStart.set(k, Date.now()); active++;
-      me.active.set(acc.login, 'запуск');
-      Promise.resolve().then(() => worker(acc, me)).then((ok) => { if (ok) { me.ok++; hist(acc, type, true); } else bad(acc, acc.error || 'не удалось'); }, (e) => { bad(acc, e.message || e); log(`  ${acc.login}: ${e.message || e}`); })
-        .finally(() => { me.done++; me.active.delete(acc.login); busy.set(k, busy.get(k) - 1); active--; save(); });
+      me.active.set(acc.login, tries.get(acc.login) ? `повтор ${tries.get(acc.login)} через другой прокси` : 'запуск');
+      let final = true;
+      Promise.resolve().then(() => worker(acc, me)).then((ok) => { final = settle(acc, !!ok, ok ? '' : acc.error || 'не удалось'); }, (e) => { final = settle(acc, false, e.message || e); if (final) log(`  ${acc.login}: ${e.message || e}`); })
+        .finally(() => { if (final) me.done++; me.active.delete(acc.login); busy.set(k, busy.get(k) - 1); active--; save(); });
     }
     if (!pending.length && !active) {
       me.finishedAt = Date.now(); flush();
-      jobsHistory.unshift({ id: me.id, type, startedAt: me.startedAt, finishedAt: me.finishedAt, total: me.total, done: me.done, ok: me.ok, fail: me.fail, stopped: me.stop, dropped: me.dropped, errors: me.errors, errList: me.errList });
+      jobsHistory.unshift({ id: me.id, type, startedAt: me.startedAt, finishedAt: me.finishedAt, total: me.total, done: me.done, ok: me.ok, fail: me.fail, retried: me.retried, fixed: me.fixed, stopped: me.stop, dropped: me.dropped, errors: me.errors, errList: me.errList });
       jobsHistory = jobsHistory.slice(0, 100); writeJson(JOBS_FILE, jobsHistory);
-      log(`${type} — завершено: успешно ${me.ok}, с ошибкой ${me.fail}` + (me.stop ? ' (остановлено)' : ''));
+      log(`${type} — завершено: успешно ${me.ok}, с ошибкой ${me.fail}` + (me.retried ? `; повторных попыток ${me.retried}, из них помогло ${me.fixed}` : '') + (me.stop ? ' (остановлено)' : ''));
       return;
     }
     setTimeout(pump, 250);
@@ -526,7 +563,7 @@ function startTest(item, count) {
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, expectedProfit: item.profit ?? null,
     sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), results: {} };
   tests.unshift(t); saveTests();
-  const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, worker: (acc, me) => testWorker(t, acc, me) });
+  const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, retry: false, worker: (acc, me) => testWorker(t, acc, me) });
   if (r.error) { tests.shift(); saveTests(); return r; }
   const me = job;
   const fin = setInterval(() => { if (me.finishedAt) { clearInterval(fin); t.status = me.stop ? 'остановлен' : 'готово'; t.finishedAt = Date.now(); saveTests(); } }, 1000);
@@ -747,7 +784,7 @@ function startCollect(tradeUrl, appid, limit) {
       }
     } finally { accepting = false; if (!senders && !queue.length) { if (mainSession) farm.closeSession(mainSession); mainSession = null; run.status = run.stopped ? 'остановлен' : 'готово'; saveCollect(); } }
   };
-  const r = runJob({ type: 'Сбор карточек на один аккаунт', list, conc: CFG.concurrency, perProxy: 1, worker: async (acc, me) => {
+  const r = runJob({ type: 'Сбор карточек на один аккаунт', list, conc: CFG.concurrency, perProxy: 1, retry: false, worker: async (acc, me) => {
     let res;
     if (process.env.FARM_FAKE) {
       await new Promise((x) => setTimeout(x, 80));
@@ -845,7 +882,7 @@ const errHint = (e) => { const h = ERR_HINT.find(([re]) => re.test(String(e || '
 function jobView() {
   if (!job) return null;
   const run = !job.finishedAt;
-  return { type: job.type, total: job.total, done: job.done, ok: job.ok, fail: job.fail, stop: job.stop, finishedAt: job.finishedAt, startedAt: job.startedAt, active: job.active.size, conc: job.conc, dropped: job.dropped,
+  return { type: job.type, total: job.total, done: job.done, ok: job.ok, fail: job.fail, stop: job.stop, finishedAt: job.finishedAt, startedAt: job.startedAt, active: job.active.size, conc: job.conc, dropped: job.dropped, retried: job.retried || 0, fixed: job.fixed || 0, waiting: run ? Math.max(0, job.total - job.done - job.active.size) : 0,
     eta: run && job.done > 5 ? Math.round((Date.now() - job.startedAt) / job.done * (job.total - job.done) / 60000) : null };
 }
 let VERSION = ''; try { VERSION = JSON.parse(fs.readFileSync(path.join(DIR, 'package.json'), 'utf8')).version; } catch { /* */ }
@@ -903,8 +940,8 @@ ${errs.length ? `<h2>Ошибки проверки</h2><div class="wrap"><table>
 }
 
 function opsTable(list) {
-  return `<table><tr><th>Операция</th><th>Начало</th><th class="n">Длилась</th><th class="n">Аккаунтов</th><th class="n">Успешно</th><th class="n">С ошибкой</th><th>Итог</th></tr>
-${list.map((j) => `<tr><td>${esc(j.type)}</td><td class="mut">${dt(j.startedAt)}</td><td class="n">${dur(j.finishedAt - j.startedAt)}</td><td class="n">${nf(j.done)}${j.done < j.total ? ` из ${nf(j.total)}` : ''}</td><td class="n ok">${nf(j.ok)}</td><td class="n ${j.fail ? 'bad' : 'mut'}">${nf(j.fail)}</td>
+  return `<table><tr><th>Операция</th><th>Начало</th><th class="n">Длилась</th><th class="n">Аккаунтов</th><th class="n">Успешно</th><th class="n">С ошибкой</th><th class="n">Повторов · помогло</th><th>Итог</th></tr>
+${list.map((j) => `<tr><td>${esc(j.type)}</td><td class="mut">${dt(j.startedAt)}</td><td class="n">${dur(j.finishedAt - j.startedAt)}</td><td class="n">${nf(j.done)}${j.done < j.total ? ` из ${nf(j.total)}` : ''}</td><td class="n ok">${nf(j.ok)}</td><td class="n ${j.fail ? 'bad' : 'mut'}">${nf(j.fail)}</td><td class="n mut">${j.retried ? `${nf(j.retried)} · ${nf(j.fixed || 0)}` : ''}</td>
 <td>${j.stopped ? badge('остановлена', 'warn') : j.fail && !j.ok ? badge('не удалась', 'bad') : badge('завершена', 'ok')}${j.dropped ? `<span class="mut">выбито ${nf(j.dropped)}</span>` : ''}</td></tr>`).join('')}</table>`;
 }
 function pageOps(q) {
@@ -1045,7 +1082,7 @@ ${openList.length ? `<h3>Лоты на площадке</h3><div class="wrap"><t
 ${myTests.map((t) => { const r = t.results[a.login]; return `<tr><td>${esc(t.name)}</td><td class="mut">${dt(t.createdAt)}</td><td>${stepBadge(r.step)}</td><td class="n">${r.spent ? money(r.spent) : ''}</td><td class="n">${r.dropped || ''}</td><td class="n">${r.listed || ''}</td><td class="n">${r.expected ? money(r.expected) : ''}</td><td class="w bad">${esc(r.error)}</td></tr>`; }).join('')}</table>` : emptyBox('Этот аккаунт в тестах не участвовал.')}</div>
 
 <h2>Последние операции</h2>
-<div class="wrap">${(a.history || []).length ? `<table><tr><th>Когда</th><th>Операция</th><th>Итог</th></tr>${a.history.map((h) => `<tr><td class="mut">${dt(h.at)}</td><td>${esc(h.op)}</td><td class="w">${h.ok ? badge('успешно', 'ok') : badge('ошибка', 'bad') + `<span class="bad">${esc(h.note)}</span>`}</td></tr>`).join('')}</table>` : emptyBox('С этим аккаунтом программа ещё ничего не делала.')}</div>`, { live: true });
+<div class="wrap">${(a.history || []).length ? `<table><tr><th>Когда</th><th>Операция</th><th>Итог</th></tr>${a.history.map((h) => `<tr><td class="mut">${dt(h.at)}</td><td>${esc(h.op)}</td><td class="w">${h.ok ? badge('успешно', 'ok') + (h.note ? `<span class="mut">${esc(h.note)}</span>` : '') : badge('ошибка', 'bad') + `<span class="bad">${esc(h.note)}</span>`}</td></tr>`).join('')}</table>` : emptyBox('С этим аккаунтом программа ещё ничего не делала.')}</div>`, { live: true });
 }
 const stepBadge = (s) => badge(esc(s), s === 'готово' ? 'ok' : s === 'ошибка' ? 'bad' : s === 'остановлен' ? 'warn' : '');
 
@@ -1440,6 +1477,7 @@ const SETTINGS = [
     ['concurrency', 'Проверка: аккаунтов одновременно', 'не больше числа прокси', 1, 500],
     ['perProxyDelaySec', 'Пауза между входами через один прокси, с', 'меньше 10 — Steam начинает отказывать', 0, 600],
     ['loginTimeoutSec', 'Сколько ждать ответа при входе, с', '', 10, 300],
+    ['retryRounds', 'Повторов при сбое связи', 'в конце задания, через другой прокси; 0 — не повторять', 0, 5],
     ['farmConcurrency', 'Фарм и тесты: аккаунтов одновременно', '', 1, 2000],
     ['farmPerProxy', 'Фарм: аккаунтов на одном прокси', '', 1, 50]]],
   ['Фарм', [
