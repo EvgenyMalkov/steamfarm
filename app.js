@@ -1220,6 +1220,28 @@ ${card(money(tot.sale.all), `получено с продаж · сегодня 
 ${card(signed(tot.sale.all + tot.buy.all), 'продажи минус покупки', tot.sale.all + tot.buy.all >= 0 ? 'ok' : 'bad')}
 ${card(signed(tot.other.all), `изменения вне программы · ${nf(tot.other.n)}`, '', qs({ t: 'other', p: '' }))}</div>
 
+<h2>Как распределены балансы</h2>
+<p class="sub">Сколько аккаунтов в каждой «весовой категории» и сколько там денег. Нужно, чтобы понять, какую часть реально достать: с балансом меньше минимальной цены лота на площадке (около 3 ₽) купить нельзя ничего.</p>
+${(() => {
+    const B = [[0, 1, 'меньше 1 ₽'], [1, 3, '1–3 ₽'], [3, 10, '3–10 ₽'], [10, 21, '10–21 ₽'], [21, 50, '21–50 ₽'], [50, 200, '50–200 ₽'], [200, Infinity, 'от 200 ₽']];
+    const rows = B.map(() => ({ n: 0, sum: 0 })), byCur = {};
+    let all = 0, allSum = 0;
+    for (const a of accounts) {
+      if (!a.wallet || !(a.wallet.balance > 0)) continue;
+      const r = toRub(a.wallet.balance, a.wallet.currency); if (r == null) continue;
+      const i = B.findIndex(([lo, hi]) => r >= lo && r < hi); rows[i].n++; rows[i].sum += r; all++; allSum += r;
+      const c = byCur[a.wallet.currency] || (byCur[a.wallet.currency] = { n: 0, sum: 0, rub: 0, n3: 0, rub3: 0, n21: 0, rub21: 0 });
+      c.n++; c.sum += a.wallet.balance; c.rub += r; if (r >= 3) { c.n3++; c.rub3 += r; } if (r >= 21) { c.n21++; c.rub21 += r; }
+    }
+    if (!all) return `<div class="wrap">${emptyBox('Балансы станут известны после проверки аккаунтов.')}</div>`;
+    const pct = (x) => (allSum ? Math.round(x / allSum * 100) : 0) + '%';
+    return `<div class="cols"><div class="wrap"><table><tr><th>Баланс аккаунта</th><th class="n">Аккаунтов</th><th class="n">Всего, ₽</th><th class="n">Доля денег</th></tr>
+${B.map(([, , label], i) => `<tr><td>${label}</td><td class="n">${nf(rows[i].n)}</td><td class="n">${nf(rows[i].sum, 2)}</td><td class="n mut">${pct(rows[i].sum)}</td></tr>`).join('')}
+<tr class="total"><td>Итого</td><td class="n">${nf(all)}</td><td class="n">${nf(allSum, 2)}</td><td class="n"></td></tr></table></div>
+<div class="wrap"><table><tr><th>Валюта</th><th class="n">Аккаунтов</th><th class="n">В валюте</th><th class="n">В рублях</th><th class="n">От 3 ₽: акк. · ₽</th><th class="n">От 21 ₽: акк. · ₽</th></tr>
+${Object.entries(byCur).sort((x, y) => y[1].rub - x[1].rub).map(([c, v]) => `<tr><td><a href="/accounts?f=money&c=${encodeURIComponent(c)}&s=money">${esc(c)}</a>${fxExact(c) ? '' : ' <span class="mut" title="Курс запасной, приблизительный">≈</span>'}</td><td class="n">${nf(v.n)}</td><td class="n">${money(v.sum, c)}</td><td class="n">${nf(v.rub, 2)}</td><td class="n">${nf(v.n3)} · ${nf(v.rub3, 2)}</td><td class="n">${nf(v.n21)} · ${nf(v.rub21, 2)}</td></tr>`).join('')}</table></div></div>`;
+  })()}
+
 <h2>Движение</h2>
 <div class="chips">${[['', 'всё', ledger.length], ['buy', 'покупки', tot.buy.n], ['sale', 'продажи', tot.sale.n], ['other', 'вне программы', tot.other.n]].map(([v, t, n]) => `<a class="chip${v === type ? ' on' : ''}" href="${qs({ t: v, p: '' })}">${t}<b>${nf(n)}</b></a>`).join('')}
 <a class="chip${day === 'today' ? ' on' : ''}" href="${qs({ d: day === 'today' ? '' : 'today', p: '' })}">только сегодня</a></div>
