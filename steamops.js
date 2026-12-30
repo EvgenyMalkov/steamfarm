@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const SteamTotp = require('steam-totp');
+const crypto = require('crypto');
 const { httpRequest, sleep } = require('./farm.js');
 
 const DEBUG_DIR = path.join(__dirname, 'data', 'debug');
@@ -266,4 +267,24 @@ async function buyPackage(s, acc, subid, { country, maxTotal }) {
   throw new Error('покупка: Steam не подтвердил завершение за 30 секунд — проверь аккаунт вручную');
 }
 
-module.exports = { parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+/**
+ * Открыть веб-сессию аккаунта в браузере. По refresh-токену Steam через свой же механизм переноса сессии
+ * (login.steampowered.com/jwt/finalizelogin → settoken на каждом домене) ставит кукис входа — тот же путь,
+ * которым работает обычная кнопка входа на сайте Steam. Пароль при этом нигде не печатается.
+ * ВАЖНО: до первого живого запуска не проверено; каждый непонятный ответ Steam падает в data/debug/.
+ * Возвращает { sessionid, steamID, transfers } — список POST-переходов, которые должен выполнить сам браузер.
+ */
+async function webLoginTransfer(refreshToken, acc) {
+  if (!refreshToken) throw new Error('нет refresh-токена — сначала проверь аккаунт');
+  const sessionid = crypto.randomBytes(12).toString('hex');
+  const r = await httpRequest('https://login.steampowered.com/jwt/finalizelogin', {
+    proxy: acc && acc.proxy,
+    form: { nonce: refreshToken, sessionid, redir: 'https://steamcommunity.com/login/home/?goto=' },
+    headers: { Referer: 'https://steamcommunity.com/', Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' },
+  });
+  const j = tryJson(r.body);
+  if (!j || !Array.isArray(j.transfer_info)) { dump('finalizelogin', `HTTP ${r.status}\n${r.body}`); throw new Error('вход в браузере: Steam не отдал сессию' + (j && j.error ? ` (код ${j.error})` : ` (HTTP ${r.status})`)); }
+  return { sessionid, steamID: j.steamID || (acc && acc.steamid) || '', transfers: j.transfer_info };
+}
+
+module.exports = { webLoginTransfer, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };

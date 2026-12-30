@@ -1086,6 +1086,7 @@ ${card(nf(openList.reduce((n, [, x]) => n + x.n, 0)), `лотов на площ�
 
 <div class="form"><form style="margin:0" onsubmit="post('/api/check',{scope:'one',login:${login}});return false">${jobBtn('Проверить аккаунт', 'pri', !a.shared_secret, 'Нет maFile — войти не получится')}</form>
 <form style="margin:0" onsubmit="post('/api/farm',{mode:'scan',login:${login}});return false">${jobBtn('Посчитать карточки', '', !a.shared_secret, 'Нет maFile')}</form>
+<button type="button" class="pri" ${a.shared_secret ? '' : 'disabled title="Нет maFile"'} onclick="openSteam(${login})">Войти в браузере</button>
 <form style="margin:0" onsubmit="post('/api/farm',{mode:'farm',login:${login}});return false">${jobBtn('Выбить карточки', '', !a.shared_secret || a.limited || a.dropsLeft === 0, a.dropsLeft === 0 ? 'Карточек не осталось' : 'Недоступно для этого аккаунта')}</form>
 ${a.steamid ? `<a href="https://steamcommunity.com/profiles/${esc(a.steamid)}" target="_blank" rel="noopener">профиль в Steam</a><a href="https://steamcommunity.com/profiles/${esc(a.steamid)}/inventory/#753" target="_blank" rel="noopener">инвентарь</a>` : ''}</div>
 
@@ -1320,6 +1321,68 @@ function saveLiq(byApp, cur = 'RUB') {
   if (n) writeJson(LIQ_FILE, liquidity);
 }
 let marketCache = null, marketCacheAt = 0;
+// ---------------- вход в аккаунт через браузер (один клик → уже внутри) ----------------
+const openTokens = new Map();   // одноразовый токен → страница переноса сессии; живёт 2 минуты
+function putOpen(login, html) {
+  for (const [k, v] of openTokens) if (Date.now() - v.at > 120e3) openTokens.delete(k);
+  const t = crypto.randomBytes(16).toString('hex'); openTokens.set(t, { html, at: Date.now(), login }); return t;
+}
+/** HTML, который сам переносит сессию Steam в браузер: по очереди отправляет POST-переходы и уходит в профиль */
+function openSessionHtml(data) {
+  const payload = JSON.stringify({ steamID: data.steamID, transfers: data.transfers });
+  return `<!doctype html><meta charset="utf-8"><title>Вход в ${esc(data.login)}…</title>
+<body style="font-family:system-ui,sans-serif;background:#0f1319;color:#cdd3dc;padding:48px">
+<h2 style="font-weight:600">Открываю аккаунт ${esc(data.login)}…</h2>
+<p id="s">Передаю сессию в браузер, это пара секунд.</p>
+<iframe name="t" style="display:none"></iframe>
+<script>
+var D=${payload}, i=0;
+function go(){
+ if(i>=D.transfers.length){document.getElementById('s').textContent='Готово — открываю Steam…';location.replace('https://steamcommunity.com/my/');return;}
+ var t=D.transfers[i++], f=document.createElement('form');
+ f.method='POST';f.action=t.url;f.target='t';
+ var p=t.params||{}; if(p.steamID===undefined||p.steamID==='')p.steamID=D.steamID;
+ for(var k in p){var inp=document.createElement('input');inp.type='hidden';inp.name=k;inp.value=p[k];f.appendChild(inp);}
+ document.body.appendChild(f);f.submit();
+ setTimeout(go,500);
+}
+go();
+</script></body>`;
+}
+/** получить данные переноса сессии: берём refresh-токен, при протухшем — заходим заново */
+async function webSessionFor(a) {
+  if (a.refreshToken) { try { return await ops.webLoginTransfer(a.refreshToken, a); } catch (e) { log(`  ${a.login}: сохранённый токен не подошёл (${e.message}) — вхожу заново`); } }
+  const s = await farm.login(a, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  if (s.refreshToken) a.refreshToken = s.refreshToken;
+  a.steamid = s.steamid; save();
+  try { return await ops.webLoginTransfer(a.refreshToken, a); } finally { farm.closeSession(s); }
+}
+/** запустить браузер в отдельном профиле, чтобы не затронуть основной браузер и его вход в Steam */
+function launchBrowser(url) {
+  const { spawn } = require('child_process');
+  const prof = path.join(DATA, 'browser');
+  const run = (cmd, args) => { try { const c = spawn(cmd, args, { detached: true, stdio: 'ignore' }); c.on('error', () => {}); c.unref(); return true; } catch { return false; } };
+  const flags = ['--user-data-dir=' + prof, '--no-first-run', '--no-default-browser-check', '--new-window', url];
+  if (process.platform === 'win32') {
+    const dirs = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+    const exes = [...dirs.map((d) => path.join(d, 'Google', 'Chrome', 'Application', 'chrome.exe')), ...dirs.map((d) => path.join(d, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))];
+    for (const exe of exes) if (fs.existsSync(exe) && run(exe, flags)) return true;
+    return false;
+  }
+  if (process.platform === 'darwin') return run('open', ['-na', 'Google Chrome', '--args', ...flags]);
+  return run('google-chrome', flags) || run('chromium', flags);
+}
+async function openAccount(login) {
+  const a = accounts.find((x) => x.login === login);
+  if (!a) return { error: 'Аккаунт не найден' };
+  if (!a.shared_secret) return { error: 'Нет maFile — войти в этот аккаунт нечем' };
+  if (process.env.FARM_FAKE) { const tok = putOpen(login, `<body style="font-family:sans-serif;padding:40px;background:#0f1319;color:#cdd">Демо-режим: тут открылся бы аккаунт ${esc(login)}.</body>`); const url = `http://127.0.0.1:${CFG.port}/opensession?t=${tok}`; return { ok: true, url, launched: launchBrowser(url), msg: 'Демо: страница входа подготовлена' }; }
+  let data; try { data = await webSessionFor(a); } catch (e) { return { error: 'Войти не удалось: ' + (e.message || e) }; }
+  const tok = putOpen(login, openSessionHtml({ ...data, login }));
+  const url = `http://127.0.0.1:${CFG.port}/opensession?t=${tok}`;
+  const launched = launchBrowser(url);
+  return { ok: true, url, launched, msg: launched ? `Открываю ${login} в отдельном окне браузера…` : 'Браузер не запустился сам — открой ссылку, которая появится' };
+}
 const NEWS_KIND = { new: ['новый', 'ok'], sale: ['скидка', 'ok'], cheaper: ['подешевел', 'ok'], plus: ['стал выгодным', 'ok'], over: ['скидка кончилась', 'warn'] };
 async function tgSend(text) {
   if (!CFG.tgToken || !CFG.tgChat) return { error: 'Не заданы ключ бота и номер чата' };
@@ -1910,6 +1973,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
       else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '');
       else if (u.pathname === '/api/tg/test') { const r = await tgSend('steamfarm: проверка связи. Оповещения о скидках будут приходить сюда.'); out = r.error ? r : { ok: true, msg: 'Сообщение отправлено — проверь Telegram' }; }
+      else if (u.pathname === '/api/open') out = await openAccount(String(body.login || ''));
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
       else if (u.pathname === '/api/reassign') { if (running()) out = { error: 'Идёт задание — прокси можно перераспределить после него' }; else { assignProxies(true); flush(); log('Прокси перераспределены'); out = { ok: true, msg: 'Прокси перераспределены' }; } }
       else if (u.pathname === '/api/market') {
@@ -1923,6 +1987,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/tests') return send(200, 'text/html; charset=utf-8', pageTests());
     if (u.pathname === '/collect') return send(200, 'text/html; charset=utf-8', pageCollect());
     if (u.pathname === '/money') return send(200, 'text/html; charset=utf-8', pageMoney(u.searchParams));
+    if (u.pathname === '/opensession') { const t = openTokens.get(u.searchParams.get('t') || ''); if (!t) return send(410, 'text/plain; charset=utf-8', 'Ссылка устарела — нажми «Войти» ещё раз.'); openTokens.delete(u.searchParams.get('t')); return send(200, 'text/html; charset=utf-8', t.html); }
     if (u.pathname === '/report.txt') { res.setHeader('Content-Disposition', 'attachment; filename="report.txt"'); return send(200, 'text/plain; charset=utf-8', '\uFEFF' + buildReport()); }
     if (u.pathname === '/money.csv') { res.setHeader('Content-Disposition', 'attachment; filename="money.csv"'); return send(200, 'text/csv; charset=utf-8', moneyCsv(u.searchParams)); }
     if (u.pathname === '/sales') return send(200, 'text/html; charset=utf-8', pageSales());

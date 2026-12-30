@@ -10,6 +10,11 @@ function toast(text, kind, keep) {
   if (!keep && kind !== 'bad') setTimeout(function () { t.remove(); }, 9000);
   return t;
 }
+async function openSteam(login) {
+  toast('Вхожу в аккаунт ' + login + '…', 'ok');
+  var j = await post('/api/open', { login: login }, { stay: true });
+  if (j && j.url && !j.launched) window.open(j.url, '_blank');
+}
 async function post(url, data, opt) {
   var j;
   try { var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data || {}) }); j = await r.json(); }
