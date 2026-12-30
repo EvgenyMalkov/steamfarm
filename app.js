@@ -635,7 +635,7 @@ async function testWorker(t, acc, me) {
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
     if (f.drops) { acc.drops = f.drops; acc.dropsLeft = f.drops.reduce((n, g) => n + g.remaining, 0); acc.dropsAt = Date.now(); acc.farmError = ''; }
     const curOk = !!WCUR[wc] && fxRate(wc) != null;
-    const minLocal = Math.max(1, Math.round(CFG.minCardPrice / (fxRate(wc) || 1) * 100));   // нижняя цена задана в рублях — переводим в валюту кошелька
+    const minLocal = Math.max(1, Math.round(CFG.minCardPrice / (fxRate(wc) || 1) * 100), Math.round(((mdb.minPrice || {})[wc] || 0) * 100));   // и не ниже минимальной цены лота Steam в этой валюте   // нижняя цена задана в рублях — переводим в валюту кошелька
     if (!f.stopped && t.sell !== false && !curOk) res.note = `кошелёк в ${wc}: курс этой валюты неизвестен, продажа пропущена, карточки остались на аккаунте`;
     if (!f.stopped && t.sell !== false && curOk) {
       state('продажа');
@@ -1319,6 +1319,13 @@ function saveLiq(byApp, cur = 'RUB') {
   if (n) writeJson(LIQ_FILE, liquidity);
 }
 let marketCache = null, marketCacheAt = 0;
+/** цена ключа/билета на площадке: свежий минимальный лот от сборщика, а если его нет — середина настоящих продаж за сутки */
+function tf2Price(live, k) {
+  if (live && live.marketRub) return live;
+  const m = mdb.tf2 && mdb.tf2[k];
+  return m && Date.now() - m.at < 3 * 86400e3 ? { marketRub: m.rub, src: 'по продажам за сутки, marketdb.info' } : null;
+}
+const ratesNow = (d) => model.rates(CFG, d && d.bots, tf2Price(d && d.key, 'key'), tf2Price(d && d.ticket, 'ticket'));
 // ---------- настоящие продажи карточек за 30 дней: открытый сервис marketdb.info ----------
 const MDB_FILE = path.join(DATA, 'mdb.json');
 let mdb = readJson(MDB_FILE, { at: 0, apps: {} });     // apps[appid] = {c — разных карточек продавалось, s — продаж за 30 дней, p — середина цены продажи, ₽}
@@ -1339,11 +1346,22 @@ function mdbAggregate(items) {
 }
 async function loadMdb() {
   try {
-    const j = await (await fetch('https://marketdb.info/api/v1/prices?game=753&hours=720&currency=RUB', { signal: AbortSignal.timeout(120000) })).json();
+    const API = 'https://marketdb.info/api/v1/', getJ = async (q, ms = 120000) => { const r = await fetch(API + q, { signal: AbortSignal.timeout(ms) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); };
+    const j = await getJ('prices?game=753&hours=720&currency=RUB');
     const apps = mdbAggregate(j.items);
     if (Object.keys(apps).length < 500) throw new Error('в ответе слишком мало игр: ' + Object.keys(apps).length);
-    mdb = { at: Date.now(), apps }; writeJson(MDB_FILE, mdb); liqMerged = null;
-    log(`Продажи карточек за 30 дней обновлены (marketdb.info): игр ${Object.keys(apps).length}`);
+    const next = { at: Date.now(), apps, tf2: mdb.tf2 || {}, minPrice: mdb.minPrice || {}, weekAt: 0 };
+    const part = async (what, fn) => { try { await farm.sleep(2500); await fn(); } catch (e) { log(`  marketdb.info, ${what}: не получено — ${e.message || e}`); } };
+    // продажи за неделю — чтобы видеть, растёт спрос или падает
+    await part('продажи за неделю', async () => { const w = mdbAggregate((await getJ('prices?game=753&hours=168&currency=RUB')).items); for (const [id, a] of Object.entries(w)) if (apps[id]) apps[id].s7 = a.s; next.weekAt = Date.now(); });
+    // ключ и билет TF2: середина цены настоящих продаж за сутки
+    for (const [k, name] of [['key', 'Mann Co. Supply Crate Key'], ['ticket', 'Tour of Duty Ticket']]) {
+      await part(k === 'key' ? 'цена ключа' : 'цена билета', async () => { const x = await getJ(`prices?game=440&hours=24&currency=RUB&market_hash_name=${encodeURIComponent(name)}`, 30000); const rub = Number(x.median_price) || Number(x.avg_price) || 0; if (rub > 0) next.tf2[k] = { rub: r2(rub), sales: Number(x.sales) || 0, at: Date.now() }; });
+    }
+    // минимальная цена лота в каждой валюте (сколько платит покупатель)
+    await part('минимальные цены лота', async () => { const x = await getJ('minprice', 30000), o = {}; for (const r of x.rates || []) if (r && r.code && r.min_price > 0) o[r.code] = r.min_price; if (Object.keys(o).length > 5) next.minPrice = o; });
+    mdb = next; writeJson(MDB_FILE, mdb); liqMerged = null;
+    log(`Продажи карточек за 30 дней обновлены (marketdb.info): игр ${Object.keys(apps).length}` + (next.tf2.key ? `; ключ ${next.tf2.key.rub} ₽` : '') + (next.tf2.ticket ? `, билет ${next.tf2.ticket.rub} ₽` : ''));
   } catch (e) { log('Продажи карточек с marketdb.info получить не удалось — ' + (e.message || e)); }
 }
 setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (mdb.at || 0) > 12 * 3600e3) loadMdb(); }, 8000).unref();
@@ -1361,7 +1379,7 @@ function liqAll() {
     if (!fresh) return undefined;
     const a = mdb.apps[id], n = sets[id] ? sets[id][0] : a ? a.c : 0;
     if (!n) return undefined;
-    return a ? { at: mdb.at, src: 'mdb', cards: a.c, sales30: a.s, avgLow: a.p, volPerCard: a.s / 30 / n } : { at: mdb.at, src: 'mdb', cards: 0, sales30: 0, avgLow: null, volPerCard: 0 };
+    return a ? { at: mdb.at, src: 'mdb', cards: a.c, sales30: a.s, sales7: mdb.weekAt ? a.s7 || 0 : null, avgLow: a.p, volPerCard: a.s / 30 / n } : { at: mdb.at, src: 'mdb', cards: 0, sales30: 0, avgLow: null, volPerCard: 0 };
   } });
   liqMerged = { at: mdb.at, n: Object.keys(liquidity).length, map };
   return map;
@@ -1445,6 +1463,7 @@ function startMarket(why) {
   marketRunning = true;
   if (watcher.setProxies) watcher.setProxies(CFG.marketUseProxies ? marketProxies() : []);
   if (watcher.setRegions) watcher.setRegions(walletRegions());
+  if (watcher.setDemand) watcher.setDemand(Date.now() - (mdb.at || 0) < 7 * 86400e3 ? mdb.apps : null);
   log(`Рынок: сбор данных начат (${why})`); watcher.runOnce().finally(() => { marketRunning = false; marketCache = null; log('Рынок: сбор данных закончен'); });
 }
 // сам обновляет данные рынка: при запуске, если они устарели, и дальше по расписанию
@@ -1515,6 +1534,7 @@ function buildReport() {
     ln('     ' + (p.cards || []).map((c) => { const l = liqAll()[c.appid]; return `${c.appid} ${c.name}: набор ${c.n} шт./${c.setRub} ₽, ${l ? (l.src === 'mdb' ? `продаж за 30 дн ${l.sales30}, цена продажи ${l.avgLow ?? '?'} ₽` : `замер: ${l.avgLow} ₽, ${l.volPerCard}/сут`) : 'продажи неизвестны'}`; }).join('; '));
   }
   if (!packs.length) ln('  данных о наборах нет');
+  ln(`ключ TF2: ${mdb.tf2 && mdb.tf2.key ? mdb.tf2.key.rub + ' ₽ по ' + mdb.tf2.key.sales + ' продажам за сутки' : 'нет'}; билет: ${mdb.tf2 && mdb.tf2.ticket ? mdb.tf2.ticket.rub + ' ₽ по ' + mdb.tf2.ticket.sales + ' продажам' : 'нет'}; минимальная цена лота: ${['RUB', 'UAH', 'IDR', 'JPY'].map((c) => c + ' ' + ((mdb.minPrice || {})[c] ?? '?')).join(', ')}`);
   ln(`курсы Steam: ${fx.steam ? 'marketdb.info от ' + ago(fx.steamAt) : 'нет'}; продажи карточек за 30 дней: ${mdb.at ? `от ${ago(mdb.at)}, игр ${Object.keys(mdb.apps).length}` : 'не загружены'}`);
   ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
@@ -1560,12 +1580,15 @@ function regionPanel() {
 ${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a> <span class="mut">· ${p.cardGames} игр</span></td><td class="n">${money(p.rev, 'RUB')}</td>${cell(p, 'RUB')}${curs.map((c) => cell(p, c)).join('')}</tr>`).join('')}</table></div>`;
 }
 function pageMarket(q) {
-  const { d } = marketData(), R = model.rates(CFG, d && d.bots, d && d.key, d && d.ticket), glob = execRate(null);
+  const { d } = marketData(), R = ratesNow(d), glob = execRate(null);
   const N = Math.max(1, Math.min(1e6, Math.floor(+q.get('n') || 100)));
   const type = q.get('type') || '', ch = q.get('ch') || '', find = (q.get('q') || '').trim().toLowerCase(), sort = q.get('s') || 'total';
-  const minp = +q.get('minp') || 0, minc = +q.get('minc') || 0, plus = q.get('plus') !== '0', meas = q.get('meas') === '1', sus = q.get('sus') === '1';
+  const minp = +q.get('minp') || 0, minc = +q.get('minc') || 0, plus = q.get('plus') !== '0', meas = q.get('meas') === '1', sus = q.get('sus') === '1', dem = q.get('dem') === '1';
+  const LQ = liqAll();
+  /** спрос на самую слабую игру варианта: продаж одной карточки в сутки; null — неизвестно */
+  const demand = (it) => { let m = null, tr = null; for (const c of it.cards) { const l = LQ[c.appid]; if (!l || l.volPerCard == null) return { v: null, tr: null }; if (m == null || l.volPerCard < m) { m = l.volPerCard; tr = l.sales7 != null && l.sales30 > 20 ? (l.sales7 / 7) / (l.sales30 / 30) : null; } } return { v: m, tr }; };
   const all = marketItems();
-  let rows = all.filter((it) => it.cards.length).map((it) => { const e = evalItem(it, N, R, glob), c = ch ? e.channels.find((x) => x.id === ch) : e.best; return { it, e, c }; });
+  let rows = all.filter((it) => it.cards.length).map((it) => { const e = evalItem(it, N, R, glob), c = ch ? e.channels.find((x) => x.id === ch) : e.best; return { it, e, c, dm: demand(it) }; });
   const cnt = { owned: 0, steam: 0, key: 0 }; for (const r of rows) cnt[r.it.type]++;
   if (type) rows = rows.filter((r) => r.it.type === type);
   if (find) rows = rows.filter((r) => r.it.name.toLowerCase().includes(find) || r.it.cards.some((c) => String(c.name || '').toLowerCase().includes(find)));
@@ -1573,19 +1596,20 @@ function pageMarket(q) {
   if (minp) rows = rows.filter((r) => r.c.ev >= minp);
   if (minc) rows = rows.filter((r) => (r.c.chance || 0) >= minc);
   if (meas) rows = rows.filter((r) => r.e.measured);
+  if (dem) rows = rows.filter((r) => r.dm.v != null && r.dm.v >= 1);
   const susN = rows.filter((r) => r.e.suspect.length).length;
   if (!sus) rows = rows.filter((r) => !r.e.suspect.length || r.c.id !== 'market');
-  const val = { total: (r) => r.c.ev * r.e.N, acc: (r) => r.c.ev, chance: (r) => r.c.chance || 0, roi: (r) => (r.c.roi == null ? 1e9 : r.c.roi), cap: (r) => (r.c.capAcc == null ? 1e12 : r.c.capAcc) }[sort] || ((r) => r.c.ev * r.e.N);
+  const val = { total: (r) => r.c.ev * r.e.N, acc: (r) => r.c.ev, chance: (r) => r.c.chance || 0, roi: (r) => (r.c.roi == null ? 1e9 : r.c.roi), cap: (r) => (r.c.capAcc == null ? 1e12 : r.c.capAcc), demand: (r) => (r.dm.v == null ? -1 : r.dm.v) }[sort] || ((r) => r.c.ev * r.e.N);
   rows.sort((a, b) => val(b) - val(a));
   const shown = rows.slice(0, 200);
-  const qs = (o) => '/market?' + new URLSearchParams(Object.entries({ n: N === 100 ? '' : N, type, ch, q: find, s: sort === 'total' ? '' : sort, minp: minp || '', minc: minc || '', plus: plus ? '' : '0', meas: meas ? '1' : '', sus: sus ? '1' : '', ...o }).filter(([, v]) => v !== '' && v != null)).toString();
+  const qs = (o) => '/market?' + new URLSearchParams(Object.entries({ n: N === 100 ? '' : N, type, ch, q: find, s: sort === 'total' ? '' : sort, minp: minp || '', minc: minc || '', plus: plus ? '' : '0', meas: meas ? '1' : '', sus: sus ? '1' : '', dem: dem ? '1' : '', ...o }).filter(([, v]) => v !== '' && v != null)).toString();
   const noSets = all.filter((it) => !it.cards.length).length;
   const chCell = (r, id) => { const c = r.e.channels.find((x) => x.id === id); return `<td class="n ${c.ev > 0 ? (c.id === r.c.id ? 'ok' : '') : 'mut'}"${c.id === r.c.id ? ' style="font-weight:600"' : ''}>${signed(c.ev)}${c.over ? ' <span class="warn" title="Столько аккаунтов этот канал не переварит — цена или объём просядут">▼</span>' : ''}</td>`; };
-  const table = shown.length ? `<table class="tight"><tr><th>Игра или набор</th><th>Откуда</th><th class="n">Затраты</th><th class="n">Площадка</th><th class="n">Боты</th><th>Лучше сливать</th><th class="n">Шанс</th><th class="n">Держит акк.</th><th class="n">Итого</th></tr>
+  const table = shown.length ? `<table class="tight"><tr><th>Игра или набор</th><th>Откуда</th><th class="n">Затраты</th><th class="n">Площадка</th><th class="n">Боты</th><th>Лучше сливать</th><th class="n">Шанс</th><th class="n" title="Сколько раз в сутки покупают одну карточку самой слабой игры — по настоящим продажам за 30 дней. Стрелка: последняя неделя против месяца">Спрос, шт/сут</th><th class="n">Держит акк.</th><th class="n">Итого</th></tr>
 ${shown.map((r) => { const { it, e, c } = r; return `<tr><td><a href="/deal?k=${encodeURIComponent(it.key)}&n=${N}">${esc(it.name)}</a>${it.cards.length > 1 ? ` <span class="mut">· ${it.cards.length} игр</span>` : ''}${e.suspect.length ? ` <span class="warn" title="Цена карточки в базе ${nf(e.suspect[0].raw, 2)} ₽ при обычных ${nf(marketData().sane.median, 2)} ₽ — в расчёт взято ${nf(e.suspect[0].used, 2)} ₽">⚠</span>` : e.measured ? '' : ' <span class="mut" title="Ликвидность не измерена — оценка грубая">≈</span>'}</td>
 <td>${badge(TYPE[it.type][0], TYPE[it.type][1])}${it.disc ? `<span class="mut">−${it.disc}%</span>` : ''}</td>
 <td class="n">${e.cost ? money(e.cost) : '<span class="mut">0</span>'}</td>${chCell(r, 'market')}${chCell(r, 'bots')}
-<td>${c.ev > 0 ? badge(CH[c.id], 'ok') + `<span class="mut">~${c.days} дн</span>` : badge('всё в минус', 'bad')}</td><td class="n">${chanceCell(c.chance)}</td>
+<td>${c.ev > 0 ? badge(CH[c.id], 'ok') + `<span class="mut">~${c.days} дн</span>` : badge('всё в минус', 'bad')}</td><td class="n">${chanceCell(c.chance)}</td><td class="n ${r.dm.v == null ? 'mut' : r.dm.v >= 1 ? 'ok' : r.dm.v > 0 ? 'warn' : 'bad'}">${r.dm.v == null ? '?' : nf(r.dm.v, r.dm.v < 10 ? 1 : 0)}${r.dm.tr == null ? '' : r.dm.tr > 1.3 ? ' <span class="ok" title="За последнюю неделю покупают чаще, чем в среднем за месяц">↑</span>' : r.dm.tr < 0.7 ? ' <span class="bad" title="За последнюю неделю покупают реже, чем в среднем за месяц">↓</span>' : ''}</td>
 <td class="n ${c.over ? 'warn' : ''}">${c.capAcc == null ? '' : nf(c.capAcc)}</td><td class="n ${c.ev > 0 ? 'ok' : 'bad'}">${signed(c.ev * e.N)}${e.capped ? `<div class="mut" style="font-size:12px">есть только ${nf(e.N)}</div>` : ''}</td></tr>`; }).join('')}</table>` : '';
   return page('Рынок', '/market', `<h1>Рынок</h1>
 <p class="sub">Что сейчас выгодно брать, каким путём сливать карточки и с каким шансом это сойдётся. Всё пересчитано в рубли «живыми деньгами» на один аккаунт.</p>
@@ -1602,18 +1626,18 @@ ${regionPanel()}
 
 <h2>Варианты</h2>
 <div class="chips">${[['', 'все', cnt.owned + cnt.steam + cnt.key], ['owned', 'уже на аккаунтах', cnt.owned], ['steam', 'магазин Steam', cnt.steam], ['key', 'ключи оптовиков', cnt.key]].map(([v, t, n]) => `<a class="chip${v === type ? ' on' : ''}" href="${qs({ type: v })}">${t}<b>${nf(n)}</b></a>`).join('')}
-<a class="chip${plus ? ' on' : ''}" href="${qs({ plus: plus ? '0' : '' })}">только в плюс</a><a class="chip${meas ? ' on' : ''}" href="${qs({ meas: meas ? '' : '1' })}">ликвидность измерена</a><a class="chip${sus ? ' on' : ''}" href="${qs({ sus: sus ? '' : '1' })}" title="Игры, где цена карточки в базе неправдоподобно высока и прибыль держится только на площадке">показывать сомнительные цены<b>${nf(susN)}</b></a></div>
-<form class="form" method="get" action="/market">${type ? `<input type="hidden" name="type" value="${esc(type)}">` : ''}${plus ? '' : '<input type="hidden" name="plus" value="0">'}${meas ? '<input type="hidden" name="meas" value="1">' : ''}${sus ? '<input type="hidden" name="sus" value="1">' : ''}
+<a class="chip${plus ? ' on' : ''}" href="${qs({ plus: plus ? '0' : '' })}">только в плюс</a><a class="chip${meas ? ' on' : ''}" href="${qs({ meas: meas ? '' : '1' })}">ликвидность известна</a><a class="chip${dem ? ' on' : ''}" href="${qs({ dem: dem ? '' : '1' })}" title="Каждую карточку покупают хотя бы раз в сутки — по настоящим продажам за 30 дней">есть спрос</a><a class="chip${sus ? ' on' : ''}" href="${qs({ sus: sus ? '' : '1' })}" title="Игры, где цена карточки в базе неправдоподобно высока и прибыль держится только на площадке">показывать сомнительные цены<b>${nf(susN)}</b></a></div>
+<form class="form" method="get" action="/market">${type ? `<input type="hidden" name="type" value="${esc(type)}">` : ''}${plus ? '' : '<input type="hidden" name="plus" value="0">'}${meas ? '<input type="hidden" name="meas" value="1">' : ''}${dem ? '<input type="hidden" name="dem" value="1">' : ''}${sus ? '<input type="hidden" name="sus" value="1">' : ''}
 ${field('Считать для аккаунтов', `<input name="n" type="number" min="1" value="${N}" list="nlist"><datalist id="nlist"><option value="1"><option value="100"><option value="1000"><option value="5000"><option value="20000"></datalist>`)}
 ${field('Канал', `<select name="ch"><option value="">лучший для каждой игры</option>${Object.entries(CH).map(([k, v]) => `<option value="${k}"${ch === k ? ' selected' : ''}>только ${v}</option>`).join('')}</select>`)}
 ${field('Прибыль на акк. от, ₽', `<input name="minp" type="number" min="0" step="0.5" value="${minp || ''}" placeholder="любая">`)}
 ${field('Шанс от, %', `<input name="minc" type="number" min="0" max="100" step="5" value="${minc || ''}" placeholder="любой">`)}
-${field('Порядок', `<select name="s">${[['total', 'по итогу на все аккаунты'], ['acc', 'по прибыли на аккаунт'], ['chance', 'по шансу'], ['roi', 'по отдаче на рубль'], ['cap', 'по ёмкости']].map(([v, t]) => `<option value="${v}"${v === sort ? ' selected' : ''}>${t}</option>`).join('')}</select>`)}
+${field('Порядок', `<select name="s">${[['total', 'по итогу на все аккаунты'], ['acc', 'по прибыли на аккаунт'], ['chance', 'по шансу'], ['roi', 'по отдаче на рубль'], ['cap', 'по ёмкости'], ['demand', 'по спросу на карточки']].map(([v, t]) => `<option value="${v}"${v === sort ? ' selected' : ''}>${t}</option>`).join('')}</select>`)}
 ${field('Поиск', `<input name="q" placeholder="название игры" value="${esc(find)}">`, 'grow')}<button>Пересчитать</button>${q.toString() ? '<a href="/market" style="padding-bottom:8px">сбросить</a>' : ''}</form>
 <div class="head"><span class="mut">Подошло ${nf(rows.length)}${rows.length > shown.length ? `, показаны первые ${shown.length}` : ''} · расчёт на ${nf(N)} акк. · нажми на название — разбор и запуск теста</span></div>
 <div class="wrap">${table || emptyBox(!d && !cnt.owned ? (marketRunning ? 'Идёт первый сбор данных — список появится, когда он закончится.' : 'Данных ещё нет. Нажми «Обновить данные».')
     : (() => {
-      if (!plus || type || find || minp || minc || meas || ch) return 'Под эти условия ничего не подошло.';
+      if (!plus || type || find || minp || minc || meas || dem || ch) return 'Под эти условия ничего не подошло.';
       const at = (n) => all.filter((it) => it.cards.length).filter((it) => { const e = evalItem(it, n, R, glob); return e.best.ev > 0 && !(e.suspect.length && e.best.id === 'market'); }).length;
       const n1 = N > 1 ? at(1) : 0, n10 = N > 10 ? at(10) : 0;
       return `На ${nf(N)} аккаунтах в плюс не выходит ни один вариант: каналы сбыта столько не переваривают.` + (n1 ? ` На 1 аккаунте в плюсе ${nf(n1)}${n10 ? `, на 10 — ${nf(n10)}` : ''}.` : ' На 1 аккаунте тоже.');
@@ -1631,7 +1655,7 @@ ${TEST_DIALOG()}`, { live: marketRunning });
 function pageDeal(q) {
   const key = q.get('k') || '', it = marketItems().find((x) => x.key === key);
   if (!it || !it.cards.length) return page('Вариант', '/market', `<h1>Вариант не найден</h1><div class="wrap">${emptyBox('Его больше нет в данных рынка — возможно, скидка закончилась.', linkBtn('/market', 'К рынку'))}</div>`);
-  const { d } = marketData(), R = model.rates(CFG, d && d.bots, d && d.key, d && d.ticket), glob = execRate(null);
+  const { d } = marketData(), R = ratesNow(d), glob = execRate(null);
   const N = Math.max(1, Math.min(1e6, Math.floor(+q.get('n') || 100)));
   const e = evalItem(it, N, R, glob), b = e.best, ev = testEvidence(it.match), nEl = it.test ? eligible(it.test).length : 0;
   const steps = [1, 10, 100, 1000, 5000, 20000].filter((n) => !it.maxN || n <= it.maxN).map((n) => ({ n, e: evalItem(it, n, R, glob) }));

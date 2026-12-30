@@ -43,7 +43,7 @@ const PRIOR = {
 /** курсы обмена из настроек и данных о ботах */
 function rates(cfg, bots, key, ticket) {
   // цены на площадке программа берёт сама; число из настроек — только если задано вручную или площадка не ответила
-  const pick = (manual, live, fallback) => (manual > 0 ? [manual, 'из настроек'] : live && live.marketRub ? [live.marketRub, 'с площадки'] : [fallback, 'запасное значение']);
+  const pick = (manual, live, fallback) => (manual > 0 ? [manual, 'из настроек'] : live && live.marketRub ? [live.marketRub, live.src || 'с площадки'] : [fallback, 'запасное значение']);
   const [keyMarket, keyMarketSource] = pick(cfg.keyMarketRub, key, 178);
   const [ticketMarket, ticketMarketSource] = pick(cfg.ticketMarketRub, ticket, 87);
   const net = (rub) => sellerGets(Math.round(rub * 100)) / 100;

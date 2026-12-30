@@ -415,6 +415,8 @@ async function checkItemDefs(g) {
 
 // ---------- регионы: валюты кошельков, кроме основной. Задаёт панель по своим аккаунтам ----------
 let regions = [];   // [{cur:'UAH', cc:'ua', id:18}]
+let demand = null;   // настоящие продажи карточек за 30 дней: {appid: {s — продаж, p — цена продажи ₽}}; задаёт панель
+function setDemand(map) { demand = map && Object.keys(map).length ? map : null; }
 function setRegions(list) { regions = (list || []).filter((r) => r && r.cur && r.cc && r.id).slice(0, 6); }
 /** «74,50₴», «Rp 37 499», «Rp 37.499», «1.234,56» → число. Разделитель с 1–2 цифрами в конце — дробная часть, иначе разряды */
 function parseAmount(text) {
@@ -533,6 +535,20 @@ async function loadDeals(st, sce) {
   // набор выгоден как раз тогда, когда игры поодиночке не окупаются, поэтому кандидатов берём по отдаче на рубль и по глубине скидки
   const cand = games.slice().sort((a, b) => b.rev / b.price - a.rev / a.price).slice(0, 500);
   for (const g of games) if (g.disc >= 75 && cand.length < 900 && !cand.includes(g)) cand.push(g);
+  // от спроса: игры, чьи карточки на самом деле покупают (каждую — хотя бы раз в двое суток), по отдаче на рубль при цене настоящих продаж. Их наборы ищем первыми
+  if (demand) {
+    const hot = [];
+    for (const g of games) {
+      const dm = demand[g.appid];
+      if (!dm || !(dm.p > 0) || dm.s / 30 / g.n < 0.5) continue;
+      g.sales30 = dm.s; g.realRev = r2(Math.ceil(g.n / 2) * sellerNet(dm.p * 100) / 100);
+      hot.push(g);
+    }
+    hot.sort((a, b) => b.realRev / b.price - a.realRev / a.price);
+    const first = hot.slice(0, 300), seen = new Set(first);
+    cand.unshift(...first); for (let i = cand.length - 1; i >= first.length; i--) if (seen.has(cand[i])) cand.splice(i, 1);
+    log(`  по спросу: игр с живыми продажами карточек ${hot.length}, в поиск наборов первыми идут ${first.length}`);
+  }
   const top = cand.filter((g) => !st.appPkgs[g.appid] || now() - st.appPkgs[g.appid].at > 3 * DAY).slice(0, CFG.packageChecksPerRun);
   let topN = 0;
   for (const g of top) {
@@ -781,4 +797,4 @@ if (require.main === module) {
   else if (cmd === 'loop') { serve(); runOnce(); setInterval(runOnce, CFG.runEveryHours * 3600e3); }
   else console.log('Команды: run | serve | loop');
 }
-module.exports = { status, setProxies, setRegions, parseAmount, proxyStat, _test: { setProxyGet: (f) => { proxyGet = f; }, get, proxyCool }, parseTradeBots, parseStoreResults, parseMarketCount, parseSteamKeyStore, parseBaty, parseGamesForFarm, norm, sellerNet, runOnce };
+module.exports = { status, setProxies, setRegions, setDemand, parseAmount, proxyStat, _test: { setProxyGet: (f) => { proxyGet = f; }, get, proxyCool }, parseTradeBots, parseStoreResults, parseMarketCount, parseSteamKeyStore, parseBaty, parseGamesForFarm, norm, sellerNet, runOnce };
