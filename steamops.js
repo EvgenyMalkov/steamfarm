@@ -293,7 +293,7 @@ async function webLoginTransfer(refreshToken, acc) {
  * поэтому всё непонятное возвращается как «неизвестно» и не считается ошибкой аккаунта.
  */
 async function marketAccess(s, acc) {
-  const r = await httpGet('https://steamcommunity.com/market/eligibilitycheck/?goto=%2Fmarket%2F', { cookie: s.cookie, proxy: acc.proxy });
+  const r = await httpRequest('https://steamcommunity.com/market/eligibilitycheck/?goto=%2Fmarket%2F', { cookie: s.cookie, proxy: acc.proxy });
   const raw = (r.setCookie || []).map((c) => /^webTradeEligibility=([^;]+)/.exec(c)).filter(Boolean).map((m) => m[1])[0];
   let j = null; if (raw) { try { j = JSON.parse(decodeURIComponent(raw)); } catch { j = null; } }
   if (!j || typeof j.allowed === 'undefined') return { known: false, note: 'HTTP ' + r.status + (r.location ? ' → ' + String(r.location).replace(/\d{17}/, '…').slice(0, 50) : ''), at: Date.now() };
