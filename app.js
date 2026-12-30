@@ -528,7 +528,7 @@ function startFarm(mode, limit, login) {
       onState: (t) => me.active.set(acc.login, t), shouldStop: () => me.stop };
     try {
       let r;
-      if (process.env.FARM_FAKE) { r = await fakeFarm(acc, opts); if (scanOnly) { const h = crypto.createHash('md5').update(acc.login + 'inv').digest(); acc.inv = h[0] < 90 ? { n: 1 + h[1] % 6, apps: { 357070: 1 + h[1] % 6 }, at: Date.now() } : { n: 0, apps: {}, at: Date.now() }; } }
+      if (process.env.FARM_FAKE) { r = await fakeFarm(acc, opts); if (scanOnly) { const h = crypto.createHash('md5').update(acc.login + 'inv').digest(); acc.market = { known: true, allowed: h[2] < 80, reason: h[2] < 80 ? 0 : 16, allowedAt: 0, cooldownDays: 0, at: Date.now() }; acc.inv = h[0] < 90 ? { n: 1 + h[1] % 6, apps: { 357070: 1 + h[1] % 6 }, at: Date.now() } : { n: 0, apps: {}, at: Date.now() }; } }
       else {
         opts.onState('вход');
         const s = await farm.login(acc, opts);
@@ -539,6 +539,7 @@ function startFarm(mode, limit, login) {
           if (scanOnly || !r.stopped) {   // заодно смотрим, какие карточки уже лежат в инвентаре
             try { opts.onState('инвентарь'); const cards = await ops.getCards(s, acc); const apps = {}; for (const c of cards) apps[c.appid] = (apps[c.appid] || 0) + 1; acc.inv = { n: cards.length, apps, at: Date.now() }; acc.invError = ''; }
             catch (e) { acc.invError = String(e.message || e); }
+            try { opts.onState('доступ к площадке'); acc.market = await ops.marketAccess(s, acc); } catch (e) { acc.market = { known: false, note: String(e.message || e).slice(0, 60), at: Date.now() }; }
           }
         } finally { farm.closeSession(s); }
       }
@@ -582,6 +583,17 @@ function hotList() {
   const owned = Object.entries(s.games).map(([id, g]) => ({ kind: 'owned', name: g.name, price: 0, appids: [Number(id)], games: 1, accountsWith: g.accounts, cards: g.cards })).sort((a, b) => b.cards - a.cards);
   return { owned, buy: out.slice(0, 40), marketAt: d ? d.updated : 0 };
 }
+/** доступ к площадке: сколько аккаунтов и денег за ней */
+function marketStats() {
+  const o = { yes: 0, no: 0, unknown: 0, notChecked: 0, yesRub: 0, noRub: 0, yes21: 0, cooldown: 0 };
+  for (const a of accounts) {
+    if (a.status !== 'ok') continue;
+    const r = a.wallet ? toRub(a.wallet.balance, a.wallet.currency) || 0 : 0, m = a.market;
+    if (!m) o.notChecked++; else if (!m.known) o.unknown++; else if (m.allowed) { o.yes++; o.yesRub += r; if (r >= 21) o.yes21++; if (m.cooldownDays) o.cooldown++; } else { o.no++; o.noRub += r; }
+  }
+  return o;
+}
+const marketLine = () => { const o = marketStats(); if (!o.yes && !o.no && !o.unknown) return ''; return `<p class="sub" style="margin:8px 0 0"><b>Торговая площадка</b> (нужна, чтобы покупать и продавать карточки; наборы игр покупаются и без неё): открыта у <b class="ok">${nf(o.yes)}</b> акк. с ${money(o.yesRub, 'RUB')}${o.yes21 ? `, из них с балансом от 21 ₽ — ${nf(o.yes21)}` : ''}; закрыта у <b class="bad">${nf(o.no)}</b> акк. с ${money(o.noRub, 'RUB')}${o.unknown ? `; Steam не ответил понятно по ${nf(o.unknown)}` : ''}${o.notChecked ? `; ещё не смотрели ${nf(o.notChecked)}` : ''}.${o.cooldown ? ` У ${nf(o.cooldown)} действует задержка обменов из-за входа с нового устройства.` : ''}</p>`; };
 /** по аккаунтам с подходящим кошельком: у скольких игры набора уже есть */
 function ownStats(item) {
   const cur = item.cur || CFG.walletCurrency, ids = (item.appids || []).map(Number), o = { all: 0, part: 0, none: 0, unknown: 0 };
@@ -1040,7 +1052,7 @@ function pageAccounts(q) {
   const proxyHost = (p) => { try { return new URL(p).host; } catch { return p || ''; } };
   const filtered = f !== 'all' || find || e || g || c;
   const state = (a) => (a.status === 'ok' ? badge('в порядке', 'ok') : a.status === 'error' ? `${badge('ошибка', 'bad')}<span class="bad">${esc(a.error)}</span>${errHint(a.error) ? `<div class="mut">${esc(errHint(a.error))}</div>` : ''}` : a.shared_secret ? badge('не проверялся') : badge('нет maFile', 'warn'));
-  const flags = (a) => [a.limited ? badge('лимит', 'warn') : '', a.communityBanned ? badge('бан сообщества', 'bad') : '', a.locked ? badge('блокировка', 'bad') : '', !a.identity_secret && a.shared_secret ? badge('нет identity_secret', 'warn') : '', a.farmError ? badge('ошибка фарма', 'bad') : ''].join('');
+  const flags = (a) => [a.limited ? badge('лимит', 'warn') : '', a.market && a.market.known ? (a.market.allowed ? badge('площадка', 'ok') : badge('площадка закрыта', 'bad')) : '', a.communityBanned ? badge('бан сообщества', 'bad') : '', a.locked ? badge('блокировка', 'bad') : '', !a.identity_secret && a.shared_secret ? badge('нет identity_secret', 'warn') : '', a.farmError ? badge('ошибка фарма', 'bad') : ''].join('');
   const openN = openLots;
   // заголовок столбца: нажатие сортирует, повторное — меняет направление
   const th = (key, label, num, firstAsc) => { const on = q.get('s') === key, next = on ? (ord === 'asc' ? 'desc' : 'asc') : firstAsc ? 'asc' : 'desc';
@@ -1123,6 +1135,7 @@ ${a.steamid ? `<a href="https://steamcommunity.com/profiles/${esc(a.steamid)}" t
 <dt>Страна входа</dt><dd>${esc(a.country) || '<span class="mut">—</span>'}${a.country ? ' <span class="mut">· по адресу прокси, это не регион магазина</span>' : ''}</dd>
 <dt>Прокси</dt><dd>${esc(proxyHost(a.proxy)) || badge('не назначен', 'warn')}</dd>
 <dt>maFile</dt><dd>${a.shared_secret ? (a.identity_secret ? badge('есть', 'ok') : badge('без identity_secret — подтверждать продажи и обмены нечем', 'warn')) : badge('нет — войти нельзя', 'bad')}</dd>
+<dt>Торговая площадка</dt><dd>${!a.market ? '<span class="mut">не смотрели — «Посчитать карточки»</span>' : !a.market.known ? `<span class="warn">Steam ответил непонятно: ${esc(a.market.note || '')}</span>` : a.market.allowed ? badge('открыта', 'ok') + (a.market.cooldownDays ? ` <span class="warn">задержка обменов ${a.market.cooldownDays} дн.</span>` : '') : badge('закрыта', 'bad') + ` <span class="mut">причина Steam № ${a.market.reason}${a.market.allowedAt ? ', откроется ' + dt(a.market.allowedAt) : ''}</span>`}</dd>
 <dt>Лимит</dt><dd>${a.limited == null ? '<span class="mut">—</span>' : a.limited ? badge('да — площадка недоступна', 'warn') : no}</dd>
 <dt>Бан сообщества</dt><dd>${a.communityBanned ? yes : no}</dd><dt>Блокировка</dt><dd>${a.locked ? yes : no}</dd>
 <dt>VAC</dt><dd>${(a.vac || []).length ? a.vac.map((id) => esc(id === 730 ? 'CS2' : names[id] || 'игра ' + id)).join(', ') : no}</dd>
@@ -1289,6 +1302,7 @@ ${card(signed(tot.other.all), `изменения вне программы · $
 ${card(s.scanned ? money(s.invRub, 'RUB') : '—', s.scanned ? `2. карточки в инвентаре · ${nf(s.invCards)} шт. на ${nf(s.invAccounts)} акк.` : '2. карточки в инвентаре · ещё не считались', '', '/accounts?s=inv')}
 ${card(s.scanned ? money(s.dropsRub, 'RUB') : '—', s.scanned ? `3. ещё можно выбить · ${nf(s.dropsLeft)} карточек на ${nf(s.withDrops)} акк.` : '3. ещё можно выбить · ещё не считались', '', '/farm')}
 ${card((s.scanned ? '' : '≥ ') + money(s.walletRub + s.invRub + s.dropsRub, 'RUB'), 'всего: деньги + карточки', 'ok')}</div>
+${marketLine()}
 ${s.scanned < s.ok ? `<p class="${s.scanned ? 'mut' : 'warn'}" style="margin:8px 0 0">Карточки посчитаны на ${nf(s.scanned)} из ${nf(s.ok)} рабочих аккаунтов${s.scanned ? ' — суммы 2 и 3 неполные' : ''}. Чтобы посчитать: вкладка <a href="/farm">«Фарм»</a> → «1. Посчитать невыбитые карточки» → «Посчитать».</p>` : ''}
 
 <h2>Как распределены балансы</h2>
@@ -1622,6 +1636,7 @@ function buildReport() {
   ln(`\n== ДЕНЬГИ И КАРТОЧКИ ==`);
   ln(`кошельки: ${rub(s.walletRub)} на ${s.withBalance} акк.`);
   ln(`карточки в инвентаре: ${s.invCards} шт. на ${s.invAccounts} акк., ${rub(s.invRub)}`);
+  { const m = marketStats(); ln(`торговая площадка: открыта у ${m.yes} акк. (${rub(m.yesRub)}, с балансом от 21 ₽ — ${m.yes21}), закрыта у ${m.no} (${rub(m.noRub)}), непонятный ответ ${m.unknown}, не смотрели ${m.notChecked}, задержка обменов у ${m.cooldown}`); const un = accounts.find((a) => a.market && !a.market.known); if (un) ln('  пример непонятного ответа: ' + un.market.note); }
   ln(`ещё можно выбить: ${s.dropsLeft} карточек на ${s.withDrops} акк., ${rub(s.dropsRub)}; просмотрено ${s.scanned} акк.`);
   const B = [0, 1, 3, 10, 21, 50, 200, Infinity], by = {};
   for (const a of accounts) {

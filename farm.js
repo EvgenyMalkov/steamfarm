@@ -39,7 +39,7 @@ function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = nul
       res.setEncoding('utf8');
       res.on('data', (c) => { data += c; });
       res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '' }));
+      res.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }));
     });
     req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
     req.on('socket', (sock) => { if (!sock.listenerCount('error')) sock.on('error', () => {}); });
