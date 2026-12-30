@@ -127,6 +127,8 @@ async function loadSteamFx() {
     const j = await (await fetch('https://marketdb.info/api/v1/exchange-rates?base=RUB', { signal: AbortSignal.timeout(20000) })).json();
     const steam = {};
     for (const r of j.rates || []) if (r && r.code && r.rate > 0) steam[r.code] = 1 / r.rate;       // rate — сколько единиц валюты в одном рубле
+    const checked = Number(j.last_checked) || Number(j.timestamp) || 0;
+    if (checked && Date.now() - checked > 4 * 86400e3) { log(`Курсы Steam на marketdb.info устарели (последняя сверка ${new Date(checked).toISOString().slice(0, 10)}) — не беру`); return false; }
     if (Object.keys(steam).length > 5) { fx.steam = steam; fx.steamAt = Date.now(); writeJson(FX_FILE, fx); log(`Курсы Steam обновлены (marketdb.info): ${Object.keys(steam).length} валют`); return true; }
   } catch { /* останется замер по ключу или обычный курс */ }
   log('Курсы Steam с marketdb.info получить не удалось — считаю по цене ключа или по курсу Банка России');
@@ -1476,32 +1478,30 @@ function mdbAggregate(items) {
 async function loadMdb() {
   try {
     const API = 'https://marketdb.info/api/v1/', getJ = async (q, ms = 120000) => { const r = await fetch(API + q, { signal: AbortSignal.timeout(ms) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); };
-    const j = await getJ('prices?game=753&hours=720&currency=RUB');
-    const apps = mdbAggregate(j.items);
+    // Автор сервиса подтвердил: сбор новых продаж остановился после 3 декабря 2026 (Steam сменил формат), поэтому «за сутки/неделю/месяц»
+    // там почти пусто. Берём все продажи с начала наблюдений (26.10.2025) и приводим к среднему за 30 дней — это обычный спрос, но не сегодняшний.
+    const j = await getJ('prices?game=753&currency=RUB', 240000);
+    const apps = mdbAggregate(j.items), SPAN = Math.max(30, (Date.UTC(2026, 11, 3) - Date.UTC(2025, 9, 26)) / 86400e3);
+    for (const a of Object.values(apps)) { a.all = a.s; a.s = Math.round(a.s * 30 / SPAN * 10) / 10; }
     if (Object.keys(apps).length < 500) throw new Error('в ответе слишком мало игр: ' + Object.keys(apps).length);
-    const next = { at: Date.now(), apps, tf2: mdb.tf2 || {}, minPrice: mdb.minPrice || {}, weekAt: 0 };
+    const next = { at: Date.now(), apps, tf2: {}, minPrice: mdb.minPrice || {}, weekAt: 0, span: 'all' };
     const part = async (what, fn) => { try { await farm.sleep(2500); await fn(); } catch (e) { log(`  marketdb.info, ${what}: не получено — ${e.message || e}`); } };
-    // продажи за неделю — чтобы видеть, растёт спрос или падает
-    await part('продажи за неделю', async () => { const w = mdbAggregate((await getJ('prices?game=753&hours=168&currency=RUB')).items); for (const [id, a] of Object.entries(w)) if (apps[id]) apps[id].s7 = a.s; next.weekAt = Date.now(); });
-    // ключ и билет TF2: середина цены настоящих продаж за сутки
-    for (const [k, name] of [['key', 'Mann Co. Supply Crate Key'], ['ticket', 'Tour of Duty Ticket']]) {
-      await part(k === 'key' ? 'цена ключа' : 'цена билета', async () => { const x = await getJ(`prices?game=440&hours=24&currency=RUB&market_hash_name=${encodeURIComponent(name)}`, 30000); const rub = Number(x.median_price) || Number(x.avg_price) || 0; if (rub > 0) next.tf2[k] = { rub: r2(rub), sales: Number(x.sales) || 0, at: Date.now() }; });
-    }
+    next.tf2 = {};   // цены ключа и билета оттуда больше не берём: свежих продаж в сервисе нет
     // минимальная цена лота в каждой валюте (сколько платит покупатель)
     await part('минимальные цены лота', async () => { const x = await getJ('minprice', 30000), o = {}; for (const r of x.rates || []) if (r && r.code && r.min_price > 0) o[r.code] = r.min_price; if (Object.keys(o).length > 5) next.minPrice = o; });
     mdb = next; writeJson(MDB_FILE, mdb); liqMerged = null;
-    log(`Продажи карточек за 30 дней обновлены (marketdb.info): игр ${Object.keys(apps).length}` + (next.tf2.key ? `; ключ ${next.tf2.key.rub} ₽` : '') + (next.tf2.ticket ? `, билет ${next.tf2.ticket.rub} ₽` : ''));
+    log(`Продажи карточек обновлены (marketdb.info, данные по 3 декабря 2026): игр ${Object.keys(apps).length}`);
   } catch (e) { log('Продажи карточек с marketdb.info получить не удалось — ' + (e.message || e)); }
 }
-setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (mdb.at || 0) > 12 * 3600e3) loadMdb(); }, 8000).unref();
-setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (mdb.at || 0) > 12 * 3600e3) loadMdb(); }, 3600e3).unref();
+setTimeout(() => { if (!process.env.FARM_FAKE && (mdb.span !== 'all' || Date.now() - (mdb.at || 0) > 7 * 86400e3)) loadMdb(); }, 8000).unref();
+setInterval(() => { if (!process.env.FARM_FAKE && (mdb.span !== 'all' || Date.now() - (mdb.at || 0) > 7 * 86400e3)) loadMdb(); }, 3600e3).unref();
 /**
  * Ликвидность для расчёта: свой замер с аккаунта, а где его нет — настоящие продажи за 30 дней.
  * Игра, которой в продажах нет вовсе, получает ноль продаж: её карточки за месяц никто не купил.
  */
 function liqAll() {
   if (liqMerged && liqMerged.at === mdb.at && liqMerged.n === Object.keys(liquidity).length) return liqMerged.map;
-  const fresh = Date.now() - (mdb.at || 0) < 7 * 86400e3, sets = marketData().sets;
+  const fresh = (mdb.span === 'all' || process.env.FARM_FAKE) && Date.now() - (mdb.at || 0) < 30 * 86400e3, sets = marketData().sets;
   const map = new Proxy({}, { get: (_, id) => {
     if (typeof id !== 'string' || !/^\d+$/.test(id)) return undefined;
     if (liquidity[id]) return liquidity[id];
@@ -1592,7 +1592,7 @@ function startMarket(why) {
   marketRunning = true;
   if (watcher.setProxies) watcher.setProxies(CFG.marketUseProxies ? marketProxies() : []);
   if (watcher.setRegions) watcher.setRegions(walletRegions());
-  if (watcher.setDemand) watcher.setDemand(Date.now() - (mdb.at || 0) < 7 * 86400e3 ? mdb.apps : null);
+  if (watcher.setDemand) watcher.setDemand(mdb.span === 'all' || process.env.FARM_FAKE ? mdb.apps : null);
   log(`Рынок: сбор данных начат (${why})`); watcher.runOnce().finally(() => { marketRunning = false; marketCache = null; notifyNews().catch(() => {}); log('Рынок: сбор данных закончен'); });
 }
 // сам обновляет данные рынка: при запуске, если они устарели, и дальше по расписанию
@@ -1661,7 +1661,7 @@ function buildReport() {
       return `${c}: ${nf(rg.local, 2)} (≈${nf(rg.local * rate, 2)} ₽), могут купить ${n}`;
     });
     ln(`  sub/${p.id} ${p.name} · игр с карточками ${p.cardGames} · карточки дадут ${rub(p.rev)} · скидка ${p.disc}% · ${cells.join(' · ')}`);
-    ln('     ' + (p.cards || []).map((c) => { const l = liqAll()[c.appid]; return `${c.appid} ${c.name}: набор ${c.n} шт./${c.setRub} ₽, ${l ? (l.src === 'mdb' ? `продаж за 30 дн ${l.sales30}, цена продажи ${l.avgLow ?? '?'} ₽` : `замер: ${l.avgLow} ₽, ${l.volPerCard}/сут`) : 'продажи неизвестны'}`; }).join('; '));
+    ln('     ' + (p.cards || []).map((c) => { const l = liqAll()[c.appid]; return `${c.appid} ${c.name}: набор ${c.n} шт./${c.setRub} ₽, ${l ? (l.src === 'mdb' ? `обычно ${l.sales30} продаж в месяц (данные до 03.12.2026), цена продажи ${l.avgLow ?? '?'} ₽` : `замер: ${l.avgLow} ₽, ${l.volPerCard}/сут`) : 'продажи неизвестны'}`; }).join('; '));
   }
   if (!packs.length) ln('  данных о наборах нет');
   ln(`ключ TF2: ${mdb.tf2 && mdb.tf2.key ? mdb.tf2.key.rub + ' ₽ по ' + mdb.tf2.key.sales + ' продажам за сутки' : 'нет'}; билет: ${mdb.tf2 && mdb.tf2.ticket ? mdb.tf2.ticket.rub + ' ₽ по ' + mdb.tf2.ticket.sales + ' продажам' : 'нет'}; минимальная цена лота: ${['RUB', 'UAH', 'IDR', 'JPY'].map((c) => c + ' ' + ((mdb.minPrice || {})[c] ?? '?')).join(', ')}`);
@@ -1735,7 +1735,7 @@ function pageMarket(q) {
   const qs = (o) => '/market?' + new URLSearchParams(Object.entries({ n: N === 100 ? '' : N, type, ch, q: find, s: sort === 'total' ? '' : sort, minp: minp || '', minc: minc || '', plus: plus ? '' : '0', meas: meas ? '1' : '', sus: sus ? '1' : '', dem: dem ? '1' : '', ...o }).filter(([, v]) => v !== '' && v != null)).toString();
   const noSets = all.filter((it) => !it.cards.length).length;
   const chCell = (r, id) => { const c = r.e.channels.find((x) => x.id === id); return `<td class="n ${c.ev > 0 ? (c.id === r.c.id ? 'ok' : '') : 'mut'}"${c.id === r.c.id ? ' style="font-weight:600"' : ''}>${signed(c.ev)}${c.over ? ' <span class="warn" title="Столько аккаунтов этот канал не переварит — цена или объём просядут">▼</span>' : ''}</td>`; };
-  const table = shown.length ? `<table class="tight"><tr><th>Игра или набор</th><th>Откуда</th><th class="n">Затраты</th><th class="n">Площадка</th><th class="n">Боты</th><th>Лучше сливать</th><th class="n">Шанс</th><th class="n" title="Сколько раз в сутки покупают одну карточку самой слабой игры — по настоящим продажам за 30 дней. Стрелка: последняя неделя против месяца">Спрос, шт/сут</th><th class="n">Держит акк.</th><th class="n">Итого</th></tr>
+  const table = shown.length ? `<table class="tight"><tr><th>Игра или набор</th><th>Откуда</th><th class="n">Затраты</th><th class="n">Площадка</th><th class="n">Боты</th><th>Лучше сливать</th><th class="n">Шанс</th><th class="n" title="Сколько раз в сутки обычно покупают одну карточку самой слабой игры — среднее по настоящим продажам с октября 2025 по 3 декабря 2026. Свежее данных нет">Спрос, шт/сут</th><th class="n">Держит акк.</th><th class="n">Итого</th></tr>
 ${shown.map((r) => { const { it, e, c } = r; return `<tr><td><a href="/deal?k=${encodeURIComponent(it.key)}&n=${N}">${esc(it.name)}</a>${it.cards.length > 1 ? ` <span class="mut">· ${it.cards.length} игр</span>` : ''}${e.suspect.length ? ` <span class="warn" title="Цена карточки в базе ${nf(e.suspect[0].raw, 2)} ₽ при обычных ${nf(marketData().sane.median, 2)} ₽ — в расчёт взято ${nf(e.suspect[0].used, 2)} ₽">⚠</span>` : e.measured ? '' : ' <span class="mut" title="Ликвидность не измерена — оценка грубая">≈</span>'}</td>
 <td>${badge(TYPE[it.type][0], TYPE[it.type][1])}${it.disc ? `<span class="mut">−${it.disc}%</span>` : ''}</td>
 <td class="n">${e.cost ? money(e.cost) : '<span class="mut">0</span>'}</td>${chCell(r, 'market')}${chCell(r, 'bots')}
@@ -1757,7 +1757,7 @@ ${regionPanel()}
 
 <h2>Варианты</h2>
 <div class="chips">${[['', 'все', cnt.owned + cnt.steam + cnt.key], ['owned', 'уже на аккаунтах', cnt.owned], ['steam', 'магазин Steam', cnt.steam], ['key', 'ключи оптовиков', cnt.key]].map(([v, t, n]) => `<a class="chip${v === type ? ' on' : ''}" href="${qs({ type: v })}">${t}<b>${nf(n)}</b></a>`).join('')}
-<a class="chip${plus ? ' on' : ''}" href="${qs({ plus: plus ? '0' : '' })}">только в плюс</a><a class="chip${meas ? ' on' : ''}" href="${qs({ meas: meas ? '' : '1' })}">ликвидность известна</a><a class="chip${dem ? ' on' : ''}" href="${qs({ dem: dem ? '' : '1' })}" title="Каждую карточку покупают хотя бы раз в сутки — по настоящим продажам за 30 дней">есть спрос</a><a class="chip${sus ? ' on' : ''}" href="${qs({ sus: sus ? '' : '1' })}" title="Игры, где цена карточки в базе неправдоподобно высока и прибыль держится только на площадке">показывать сомнительные цены<b>${nf(susN)}</b></a></div>
+<a class="chip${plus ? ' on' : ''}" href="${qs({ plus: plus ? '0' : '' })}">только в плюс</a><a class="chip${meas ? ' on' : ''}" href="${qs({ meas: meas ? '' : '1' })}">ликвидность известна</a><a class="chip${dem ? ' on' : ''}" href="${qs({ dem: dem ? '' : '1' })}" title="Каждую карточку обычно покупают хотя бы раз в сутки — среднее по продажам до 3 декабря 2026">есть спрос</a><a class="chip${sus ? ' on' : ''}" href="${qs({ sus: sus ? '' : '1' })}" title="Игры, где цена карточки в базе неправдоподобно высока и прибыль держится только на площадке">показывать сомнительные цены<b>${nf(susN)}</b></a></div>
 <form class="form" method="get" action="/market">${type ? `<input type="hidden" name="type" value="${esc(type)}">` : ''}${plus ? '' : '<input type="hidden" name="plus" value="0">'}${meas ? '<input type="hidden" name="meas" value="1">' : ''}${dem ? '<input type="hidden" name="dem" value="1">' : ''}${sus ? '<input type="hidden" name="sus" value="1">' : ''}
 ${field('Считать для аккаунтов', `<input name="n" type="number" min="1" value="${N}" list="nlist"><datalist id="nlist"><option value="1"><option value="100"><option value="1000"><option value="5000"><option value="20000"></datalist>`)}
 ${field('Канал', `<select name="ch"><option value="">лучший для каждой игры</option>${Object.entries(CH).map(([k, v]) => `<option value="${k}"${ch === k ? ' selected' : ''}>только ${v}</option>`).join('')}</select>`)}
@@ -1792,7 +1792,7 @@ function pageDeal(q) {
   const steps = [1, 10, 100, 1000, 5000, 20000].filter((n) => !it.maxN || n <= it.maxN).map((n) => ({ n, e: evalItem(it, n, R, glob) }));
   const why = [
     `<b>Дойдут до конца ${Math.round(e.exec * 100)}% аккаунтов</b> — ${e.execN ? `по ${nf(e.execN)} аккаунтам из твоих тестов этой игры` : glob.n ? `по ${nf(glob.n)} аккаунтам из всех твоих тестов; эту игру ещё не тестировали` : 'осторожное допущение: своих тестов ещё нет'}.`,
-    e.measured ? '<b>Ликвидность известна</b>: цены и число продаж взяты из настоящих продаж на площадке — с твоего аккаунта или из сводки продаж за 30 дней (marketdb.info).' : '<b>Ликвидность не измерена</b>: цена карточки взята из базы наборов, а продажи за сутки — допущение (4 на карточку). Запусти тест на 1 аккаунте — расчёт по площадке станет точнее.',
+    e.measured ? '<b>Ликвидность известна</b>: цены и число продаж взяты из настоящих продаж на площадке — с твоего аккаунта или из сводки marketdb.info. Сводка кончается 3 декабря 2026: это обычный спрос, а не сегодняшний.' : '<b>Ликвидность не измерена</b>: цена карточки взята из базы наборов, а продажи за сутки — допущение (4 на карточку). Запусти тест на 1 аккаунте — расчёт по площадке станет точнее.',
     e.suspect.length ? `<b>Цена карточки в базе неправдоподобна</b>: ${e.suspect.slice(0, 3).map((x) => `${esc(x.name || 'игра ' + x.appid)} — ${nf(x.raw, 2)} ₽`).join(', ')} при обычных ${nf(marketData().sane.median, 2)} ₽. Скорее всего, это лоты, которые никто не покупает. В расчёт взято ${nf(e.suspect[0].used, 2)} ₽ за карточку; настоящую цену покажет тест на 1 аккаунте.` : '',
     e.channels[0].over ? `<b>Площадка перегружена</b>: без просадки она держит около ${nf(e.channels[0].capAcc)} аккаунтов, а считаем на ${nf(e.N)} — цена упадёт примерно до ${Math.round(e.mWorst * 100)}% от нынешней.` : `Площадка держит около ${nf(e.channels[0].capAcc)} аккаунтов — ${nf(e.N)} укладываются.`,
     e.channels[1].over ? `<b>Ботам столько не сдать</b>: по лимитам на игру они возьмут наборы примерно с ${nf(e.channels[1].capAcc)} аккаунтов.` : '',
@@ -1823,7 +1823,7 @@ ${steps.map((s) => `<tr><td class="n"><a href="/deal?k=${encodeURIComponent(key)
 <h2>Игры и карточки</h2>
 <div class="wrap"><table><tr><th>Игра</th><th class="n">Карточек в наборе</th><th class="n">Выпадет на акк.</th><th class="n">Набор стоит</th><th class="n">Карточка</th><th class="n">Продаж карточки в сутки</th><th class="n">Колебание цены</th><th>Замер</th></tr>
 ${it.cards.map((c) => { const l = liqAll()[c.appid], v = d && d.vol ? d.vol[c.appid] : null; return `<tr><td><a href="https://steamcommunity.com/market/search?appid=753&category_753_Game[]=tag_app_${c.appid}" target="_blank" rel="noopener">${esc(c.name || 'игра ' + c.appid)}</a></td><td class="n">${c.n}</td><td class="n">${nf(c.drops, c.drops % 1 ? 1 : 0)}</td><td class="n">${money(c.setRub)}</td>
-<td class="n">${money(l && l.avgLow ? l.avgLow : c.setRub / c.n)}</td><td class="n">${l && l.volPerCard != null ? nf(l.volPerCard, 1) : '<span class="mut">~4</span>'}</td><td class="n">${v == null ? '<span class="mut">мало снимков</span>' : Math.round(v * 100) + '%'}</td><td>${l ? (l.src === 'mdb' ? badge(l.sales30 ? `продажи за 30 дн: ${nf(l.sales30)}` : 'за 30 дней продаж нет', l.sales30 ? 'ok' : 'bad') : badge('измерено ' + ago(l.at), 'ok')) : badge('не измерено')}</td></tr>`; }).join('')}</table></div>
+<td class="n">${money(l && l.avgLow ? l.avgLow : c.setRub / c.n)}</td><td class="n">${l && l.volPerCard != null ? nf(l.volPerCard, 1) : '<span class="mut">~4</span>'}</td><td class="n">${v == null ? '<span class="mut">мало снимков</span>' : Math.round(v * 100) + '%'}</td><td>${l ? (l.src === 'mdb' ? badge(l.sales30 ? `обычно ${nf(l.sales30)} продаж в месяц` : 'продаж не было', l.sales30 ? 'ok' : 'bad') : badge('измерено ' + ago(l.at), 'ok')) : badge('не измерено')}</td></tr>`; }).join('')}</table></div>
 
 <h2>Что показали тесты</h2>
 <div class="wrap">${ev ? `<table><tr><th class="n">Аккаунтов прошло</th><th class="n">По выставленным ценам на акк.</th><th class="n">Уже пришло на акк.</th></tr><tr><td class="n">${nf(ev.acc)}</td><td class="n ${ev.perAcc >= 0 ? 'ok' : 'bad'}">${signed(ev.perAcc)}</td><td class="n">${ev.gotPerAcc == null ? '<span class="mut">обнови отчёт теста</span>' : money(ev.gotPerAcc)}</td></tr></table>`
