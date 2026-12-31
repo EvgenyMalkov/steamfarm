@@ -356,6 +356,82 @@ async function priceHistory(s, acc, appid, hash, days = 30) {
   if (!j || !j.success || !Array.isArray(j.prices)) { if (r.status !== 200) throw new Error('история продаж: HTTP ' + r.status); return null; }
   return parseHistory(j, days);
 }
+// ---------- покупка на площадке, крафт значка, перевод в самоцветы ----------
+const AJAX_HEAD = (s, ref) => ({ Referer: ref || 'https://steamcommunity.com/market/', Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' });
+/** запрос к странице профиля: Steam может перенаправить /profiles/<id>/… на /id/<имя>/… — повторяем туда же */
+async function profileRequest(s, acc, suffix, opts = {}) {
+  let url = `https://steamcommunity.com/profiles/${s.steamid}/${suffix}`, r = null;
+  for (let hop = 0; hop < 3; hop++) {
+    r = await httpRequest(url, { cookie: s.cookie, proxy: acc.proxy, ...opts });
+    if (![301, 302, 303, 307, 308].includes(r.status) || !r.location) break;
+    const to = new URL(r.location, url);
+    if (to.hostname !== 'steamcommunity.com' || /\/login/i.test(to.pathname)) throw new Error('профиль: сессия не принята');
+    url = to.toString();
+  }
+  return r;
+}
+/** весь инвентарь Steam (карточки, фоны, смайлики, самоцветы): [{assetid, appid, hash, name, cls, amount}]; cls: 2 карточка, 3 фон, 4 смайлик, 7 самоцветы */
+async function getCommunityItems(s, acc) {
+  const r = await httpRequest(`https://steamcommunity.com/inventory/${s.steamid}/753/6?l=english&count=2000`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory` } });
+  if (r.status !== 200) throw new Error('инвентарь: HTTP ' + r.status);
+  const j = tryJson(r.body);
+  if (j === null && r.body.trim() === 'null') return [];
+  if (!j) throw new Error('инвентарь: ответ не разобран');
+  const desc = new Map((j.descriptions || []).map((d) => [`${d.classid}_${d.instanceid}`, d])), out = [];
+  for (const a of j.assets || []) {
+    const d = desc.get(`${a.classid}_${a.instanceid}`); if (!d) continue;
+    const t = (d.tags || []).find((x) => x.category === 'item_class');
+    out.push({ assetid: a.assetid, amount: Number(a.amount) || 1, appid: Number(d.market_fee_app) || Number(String(d.market_hash_name).split('-')[0]) || 0, hash: d.market_hash_name, name: d.name,
+      cls: t ? Number(String(t.internal_name).replace('item_class_', '')) : 0, foil: (d.tags || []).some((x) => x.category === 'cardborder' && x.internal_name === 'cardborder_1'), tradable: d.tradable == 1, marketable: d.marketable == 1 });
+  }
+  return out;
+}
+/**
+ * Купить один товар площадки заявкой на покупку по цене не выше maxPrice (минимальные единицы валюты кошелька).
+ * Заявка выше текущего минимального лота исполняется сразу по цене лота. Не исполнилась за waitSec — снимаем.
+ * Возвращает {bought, orderid, note}. Адреса — прежние, не из новой страницы площадки: её /market/actions сессиям программы отвечает 429.
+ */
+async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, onState } = {}) {
+  const sid = cookieVal(s.cookie, 'sessionid'), ref = `https://steamcommunity.com/market/listings/753/${encodeURIComponent(hash)}`;
+  const place = (confirmation) => httpRequest('https://steamcommunity.com/market/createbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref),
+    form: { sessionid: sid, currency: currencyId, appid: 753, market_hash_name: hash, price_total: maxPrice, tradefee_tax: 0, quantity: 1, billing_state: '', save_my_address: 0, ...(confirmation ? { confirmation } : {}) } });
+  let r = await place(), j = tryJson(r.body);
+  for (let i = 0; i < 2 && j && !j.buy_orderid && (j.need_confirmation || j.confirmation); i++) {       // заявку надо подтвердить в мобильном приложении
+    const cid = (j.confirmation && j.confirmation.confirmation_id) || j.confirmation_id || '';
+    if (onState) onState('подтверждаю заявку');
+    await sleep(2500); await confirmAll(s, acc); await sleep(2500);
+    r = await place(cid); j = tryJson(r.body);
+  }
+  if (!j) { dump('createbuyorder', `HTTP ${r.status}\n${r.body}`); throw new Error(`заявка на покупку: HTTP ${r.status}${r.status === 404 ? ' — адрес закрыт' : r.status === 429 ? ' — Steam режет запросы' : ''}`); }
+  if (!j.buy_orderid) throw new Error('заявка на покупку: ' + String(j.message || JSON.stringify(j)).replace(/<[^>]+>/g, ' ').slice(0, 160));
+  const orderid = String(j.buy_orderid);
+  for (let t = 0; t < waitSec; t += 5) {
+    await sleep(5000);
+    const st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref) })).body);
+    if (st && st.success == 1 && (st.purchased == 1 || Number(st.quantity_remaining) === 0 || (st.purchases || []).length)) return { bought: true, orderid, paid: (st.purchases || []).reduce((n, x) => n + (Number(x.price_total) || 0), 0) || null };
+  }
+  const c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid } })).body);
+  return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'СНЯТЬ НЕ УДАЛОСЬ, заявка висит') };
+}
+/** скрафтить значок игры на один уровень; возвращает {level, items: [названия выпавшего]} */
+async function craftBadge(s, acc, appid) {
+  const r = await profileRequest(s, acc, 'ajaxcraftbadge/', { headers: AJAX_HEAD(s, `https://steamcommunity.com/profiles/${s.steamid}/gamecards/${appid}/`),
+    form: { appid, series: 1, border_color: 0, levels: 1, sessionid: cookieVal(s.cookie, 'sessionid') } });
+  const j = tryJson(r.body);
+  if (!j) { dump('craftbadge', `HTTP ${r.status}\n${r.body}`); throw new Error('крафт: HTTP ' + r.status); }
+  if (j.success != 1) throw new Error('крафт: ' + String(j.message || JSON.stringify(j)).slice(0, 160));
+  return { level: j.Badge ? Number(j.Badge.level) || null : null, items: (j.rgDroppedItems || []).map((x) => x.title || x.label || x.name || '?') };
+}
+/** перевести предмет в самоцветы; возвращает число самоцветов */
+async function grindIntoGems(s, acc, item) {
+  const sid = cookieVal(s.cookie, 'sessionid'), head = AJAX_HEAD(s, `https://steamcommunity.com/profiles/${s.steamid}/inventory/`);
+  const g = tryJson((await profileRequest(s, acc, `ajaxgetgoovalue/?sessionid=${encodeURIComponent(sid)}&appid=${item.appid}&assetid=${item.assetid}&contextid=6`, { headers: head })).body);
+  if (!g || g.success != 1 || !(Number(g.goo_value) > 0)) throw new Error('самоцветы: цена предмета не получена');
+  const r = await profileRequest(s, acc, 'ajaxgrindintogoo/', { headers: head, form: { sessionid: sid, appid: item.appid, assetid: item.assetid, contextid: 6, goo_value_expected: g.goo_value } });
+  const j = tryJson(r.body);
+  if (!j || j.success != 1) throw new Error('самоцветы: ' + (j ? String(j.message || JSON.stringify(j)).slice(0, 120) : 'HTTP ' + r.status));
+  return Number(j['goo_value_received '] || j.goo_value_received || g.goo_value) || 0;
+}
 /** уровень значка игры на аккаунте (0 — не скрафчен); null — страница не прочиталась */
 async function badgeLevel(s, acc, appid) {
   let url = `https://steamcommunity.com/profiles/${s.steamid}/gamecards/${appid}/?l=english`, r = null;
@@ -379,4 +455,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };

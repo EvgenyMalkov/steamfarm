@@ -1619,6 +1619,78 @@ async function measureSteamFx() {
   save();
   return true;
 }
+// ---------- крафт значка: купить недостающие карточки на площадке → скрафтить → фон и смайлик в самоцветы ----------
+const CRAFT_FILE = path.join(DATA, 'craft.json');
+let craftLog = readJson(CRAFT_FILE, []);        // [{at, login, appid, steps, spent, bought, crafted, drops, gems, error}]
+function startCraft({ appid = 730, count = 1, maxRub = 30, grind = true, login = '' } = {}) {
+  const cur = CFG.walletCurrency || 'RUB', rate = fxRate(cur);
+  const KNOWN = { 730: ['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'] };          // набор CS2 — 5 карточек (сверено с площадкой 31.12.2026)
+  const names = KNOWN[appid] || (cardNames[appid] || []).filter((h) => h && !/\(Foil\)/i.test(h));
+  if (names.length < 3) return { error: `Нет названий карточек игры ${appid}` };
+  if (!rate) return { error: 'Нет курса валюты кошелька' };
+  const maxLocal = maxRub / rate, skip = inRunningTest();
+  const list = accounts.filter((a) => a.status === 'ok' && a.shared_secret && a.identity_secret && !a.limited && a.wallet && a.wallet.currency === cur && a.wallet.balance >= maxLocal && !skip.has(a.login)
+    && (login ? a.login === login : a.market && a.market.known && a.market.allowed && (!a.badge730 || a.badge730.level < 5)))
+    .sort((x, y) => x.wallet.balance - y.wallet.balance).slice(0, Math.max(1, count));
+  if (!list.length) return { error: `Нет подходящих аккаунтов: кошелёк ${cur} от ${r2(maxLocal)}, площадка открыта (проверена), значок ниже 5 уровня` };
+  const o = { appid, names, maxLocal, grind, cur };
+  const r = runJob({ type: `Крафт значка ${appid}`, list, conc: CFG.concurrency, perProxy: 1, retry: false, worker: (acc, me) => craftWorker(acc, me, o) });
+  return r.error ? r : { ok: true, msg: `Крафт на ${list.length} акк., лимит ${maxRub} ₽ на аккаунт` };
+}
+async function craftWorker(acc, me, o) {
+  const rec = { at: Date.now(), login: acc.login, appid: o.appid, steps: [], spent: 0, bought: 0, crafted: false, drops: [], gems: 0, error: '' };
+  craftLog.push(rec); if (craftLog.length > 500) craftLog.splice(0, craftLog.length - 500);
+  const step = (t) => { rec.steps.push(t); me.active.set(acc.login, t); writeJson(CRAFT_FILE, craftLog); };
+  step('вход');
+  const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    acc.steamid = s.steamid;
+    for (let i = 0; i < 20 && !s.user.wallet; i++) await farm.sleep(500);
+    const bal = () => (s.user.wallet ? s.user.wallet.balance : null), balStart = bal();
+    if (balStart == null) throw new Error('баланс кошелька не получен');
+    noteBalance(acc, balStart);
+    const curId = WCUR[o.cur][0], budget = Math.round(o.maxLocal * 100);
+    step('инвентарь');
+    const items = await ops.getCommunityItems(s, acc);
+    const have = new Set(items.filter((i) => i.cls === 2 && !i.foil && i.appid === o.appid).map((i) => i.hash)), need = o.names.filter((h) => !have.has(h));
+    const caps = {}; let total = 0;
+    for (const h of need) {            // потолок цены: середина настоящих продаж за 3 дня плюс треть
+      step('цена ' + h);
+      const ph = await ops.priceHistory(s, acc, 753, h, 3);
+      if (!ph || !(ph.median > 0)) throw new Error('цена не получена: ' + h);
+      caps[h] = Math.ceil(ph.median * 100 * 1.35) + 1; total += caps[h];
+      await farm.sleep(1500);
+    }
+    if (total > budget) throw new Error(`карточки стоят до ${total / 100}, лимит на аккаунт ${budget / 100}`);
+    if (total > Math.round(balStart * 100)) throw new Error('на кошельке не хватает');
+    for (const h of need) {
+      step(`покупаю ${h}, не дороже ${caps[h] / 100}`);
+      const b = await ops.buyCommodity(s, acc, h, caps[h], curId, { onState: (t) => me.active.set(acc.login, t) });
+      if (!b.bought) throw new Error(`не куплена ${h}: ${b.note}`);
+      rec.bought++; writeJson(CRAFT_FILE, craftLog);
+      await farm.sleep(2000);
+    }
+    step('крафт'); await farm.sleep(5000);
+    const c = await ops.craftBadge(s, acc, o.appid);
+    rec.crafted = true; rec.drops = c.items; acc.badge730 = { level: c.level || ((acc.badge730 && acc.badge730.level) || 0) + 1, at: Date.now() };
+    if (o.grind) {
+      step('самоцветы'); await farm.sleep(5000);
+      const old = new Set(items.map((i) => i.assetid)), fresh = (await ops.getCommunityItems(s, acc)).filter((i) => !old.has(i.assetid));
+      rec.got = fresh.map((i) => i.name);
+      for (const it of fresh.filter((i) => i.appid === o.appid && (i.cls === 3 || i.cls === 4))) { rec.gems += await ops.grindIntoGems(s, acc, it); await farm.sleep(1500); }
+    }
+    await farm.sleep(3000);
+    const end = bal(); rec.spent = end != null ? r2(balStart - end) : null;
+    if (end != null) { acc.wallet.balance = end; addLedger(acc, -(rec.spent || 0), end, 'buy', `карточки для значка ${o.appid}`); }
+    step('готово');
+    return true;
+  } catch (e) {
+    rec.error = String(e.message || e);
+    const end = s.user.wallet ? s.user.wallet.balance : null; if (end != null && acc.wallet) { rec.spent = r2((acc.wallet.balance || 0) - end); acc.wallet.balance = end; }
+    step('ошибка: ' + rec.error); throw e;
+  } finally { farm.closeSession(s); writeJson(CRAFT_FILE, craftLog); save(); }
+}
 /** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
 async function dropsProbe(login, appids) {
   const acc = accounts.find((a) => a.login === login);
@@ -1927,6 +1999,9 @@ function buildReport() {
   ln(`курсы Steam: ${fx.steam ? 'свой замер по ключу TF2, ' + ago(fx.steamAt) + ' — ' + Object.entries(fx.steam).map(([c, v]) => `${c} ${+v.toPrecision(4)}`).join(', ') : 'нет'}; продажи за 30 дней: игр ${Object.values(liquidity).filter((l) => l.sales30 != null).length}`);
   ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
+  ln(`\n== КРАФТ ЗНАЧКОВ ==`);
+  if (!craftLog.length) ln('не запускался');
+  for (const c of craftLog.slice(-12)) ln(`  ${new Date(c.at).toISOString().slice(5, 16).replace('T', ' ')} ${c.login}: игра ${c.appid}, куплено карточек ${c.bought}, потрачено ${c.spent ?? '?'}, значок ${c.crafted ? 'скрафчен' : 'нет'}, выпало: ${(c.got || c.drops || []).join(', ') || '—'}, самоцветов ${c.gems}; шаги: ${c.steps.slice(-4).join(' → ')}`);
   ln(`\n== ТЕСТЫ ==`);
   for (const t of tests.slice(0, 10)) { const o = testTotals(t); ln(`  ${dt(t.createdAt)} ${t.name} [${t.cur || 'свои игры'}] ${t.status}: прошло ${o.done} из ${o.accounts}, ошибок ${o.errors}, потрачено ${rub(o.spent)}, выбито ${o.dropped}, выставлено ${o.listed} на ${rub(o.expected)}, пришло ${o.actualKnown ? rub(o.actualRevenue) : '?'}`); for (const [l, r] of Object.entries(t.results || {}).filter(([, r]) => r.error).slice(0, 5)) ln(`      ${l}: ${r.error}`); }
   if (!tests.length) ln('  тестов не было');
@@ -2283,6 +2358,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/test') out = testProxies();
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
+      else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '' });
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {
