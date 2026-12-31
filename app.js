@@ -590,11 +590,17 @@ function startCheck(scope, limit, x = {}) {
 }
 
 /** mode: 'scan' — только посчитать невыбитые карточки; 'farm' — выбивать */
-function startFarm(mode, limit, login, appids) {
+function startFarm(mode, limit, login, appids, minRub = 0) {
   let list = accounts.filter((a) => a.shared_secret && (login ? a.login === login : !a.limited && a.status !== 'error'));
   if (login) { /* один аккаунт по кнопке — без отсева */ }
   else if (mode === 'farm') list = list.filter((a) => a.dropsLeft == null || a.dropsLeft > 0);   // где карточек точно нет — не трогаем
   else list = list.filter((a) => a.dropsAt == null || Date.now() - a.dropsAt > 6 * 3600e3);
+  const balRub = (a) => (a.wallet && a.wallet.balance > 0 ? toRub(a.wallet.balance, a.wallet.currency) || 0 : 0);
+  if (!login && minRub > 0) {      // проверка именно аккаунтов с деньгами: сначала те, кого ещё не смотрели на площадке, потом по убыванию баланса
+    list = accounts.filter((a) => a.shared_secret && !a.limited && a.status === 'ok' && balRub(a) >= minRub && !(a.market && a.market.known && Date.now() - a.market.at < 12 * 3600e3))
+      .sort((x, y) => balRub(y) - balRub(x));
+    if (limit > 0) { const step = Math.max(1, Math.floor(list.length / limit)); list = list.filter((_, i) => i % step === 0); }     // равномерно по всем размерам баланса
+  }
   if (limit > 0) list = list.slice(0, limit);
   const scanOnly = mode !== 'farm';
   return runJob({ type: scanOnly ? 'Подсчёт невыбитых карточек' : 'Фарм карточек', list, conc: CFG.farmConcurrency, perProxy: scanOnly ? 1 : CFG.farmPerProxy, worker: async (acc, me) => {
@@ -614,6 +620,7 @@ function startFarm(mode, limit, login, appids) {
             try { opts.onState('инвентарь'); const cards = await ops.getCards(s, acc); const apps = {}; for (const c of cards) apps[c.appid] = (apps[c.appid] || 0) + 1; acc.inv = { n: cards.length, apps, at: Date.now() }; acc.invError = ''; }
             catch (e) { acc.invError = String(e.message || e); }
             try { opts.onState('доступ к площадке'); acc.market = await ops.marketAccess(s, acc); } catch (e) { acc.market = { known: false, note: String(e.message || e).slice(0, 60), at: Date.now() }; }
+            if (scanOnly && minRub > 0) { try { opts.onState('значок CS2'); const lv = await ops.badgeLevel(s, acc, 730); if (lv != null) acc.badge730 = { level: lv, at: Date.now() }; } catch { /* */ } }
           }
         } finally { farm.closeSession(s); }
       }
@@ -1885,6 +1892,9 @@ function buildReport() {
   ln(`кошельки: ${rub(s.walletRub)} на ${s.withBalance} акк.`);
   ln(`карточки в инвентаре: ${s.invCards} шт. на ${s.invAccounts} акк., ${rub(s.invRub)}`);
   { const m = marketStats(); ln(`торговая площадка: открыта у ${m.yes} акк. (${rub(m.yesRub)}, с балансом от 21 ₽ — ${m.yes21}), закрыта у ${m.no} (${rub(m.noRub)}), непонятный ответ ${m.unknown}, не смотрели ${m.notChecked}, задержка обменов у ${m.cooldown}`); const un = accounts.find((a) => a.market && !a.market.known); if (un) ln('  пример непонятного ответа: ' + un.market.note); }
+  { const f = accounts.filter((x) => x.wallet && (toRub(x.wallet.balance, x.wallet.currency) || 0) >= 21), k = f.filter((x) => x.market && x.market.known), b = f.filter((x) => x.badge730), lv = [0, 1, 2, 3, 4, 5].map((n) => b.filter((x) => Math.min(5, x.badge730.level) === n).length);
+    const sum = (arr) => r2(arr.reduce((n, x) => n + (toRub(x.wallet.balance, x.wallet.currency) || 0), 0));
+    ln(`аккаунты с балансом от 21 ₽ (${f.length}): площадка открыта у ${k.filter((x) => x.market.allowed).length} (${sum(k.filter((x) => x.market.allowed))} ₽), закрыта у ${k.filter((x) => !x.market.allowed).length} (${sum(k.filter((x) => !x.market.allowed))} ₽), ответ не разобран у ${f.filter((x) => x.market && !x.market.known).length}, не смотрели ${f.filter((x) => !x.market).length}; причины закрытия: ${Object.entries(k.filter((x) => !x.market.allowed).reduce((m, x) => { const r = String(x.market.reason ?? x.market.note ?? '?'); m[r] = (m[r] || 0) + 1; return m; }, {})).map(([r, n]) => `${r} — ${n}`).join(', ') || 'нет'}; значок CS2 по уровням 0–5: ${lv.join('/')} (смотрели ${b.length})`); }
   ln(`ещё можно выбить: ${s.dropsLeft} карточек на ${s.withDrops} акк., ${rub(s.dropsRub)}; просмотрено ${s.scanned} акк.`);
   const B = [0, 1, 3, 10, 21, 50, 200, Infinity], by = {};
   for (const a of accounts) {
@@ -2264,7 +2274,7 @@ const server = http.createServer(async (req, res) => {
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
-      else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '', Array.isArray(body.appids) ? body.appids.map(Number).filter(Boolean) : null);
+      else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '', Array.isArray(body.appids) ? body.appids.map(Number).filter(Boolean) : null, Number(body.minRub) || 0);
       else if (u.pathname === '/api/tg/test') { const r = await tgSend('steamfarm: проверка связи. Оповещения о скидках будут приходить сюда.'); out = r.error ? r : { ok: true, msg: 'Сообщение отправлено — проверь Telegram' }; }
       else if (u.pathname === '/api/open') out = await openAccount(String(body.login || ''));
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }

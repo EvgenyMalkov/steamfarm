@@ -356,6 +356,21 @@ async function priceHistory(s, acc, appid, hash, days = 30) {
   if (!j || !j.success || !Array.isArray(j.prices)) { if (r.status !== 200) throw new Error('история продаж: HTTP ' + r.status); return null; }
   return parseHistory(j, days);
 }
+/** уровень значка игры на аккаунте (0 — не скрафчен); null — страница не прочиталась */
+async function badgeLevel(s, acc, appid) {
+  let url = `https://steamcommunity.com/profiles/${s.steamid}/gamecards/${appid}/?l=english`, r = null;
+  for (let hop = 0; hop < 4; hop++) {
+    r = await httpRequest(url, { cookie: s.cookie, proxy: acc.proxy });
+    if (![301, 302, 303, 307].includes(r.status) || !r.location) break;
+    const to = new URL(r.location, url);
+    if (to.hostname !== 'steamcommunity.com' || /\/login/i.test(to.pathname)) return null;
+    if (!to.searchParams.has('l')) to.searchParams.set('l', 'english');
+    url = to.toString();
+  }
+  if (!r || r.status !== 200 || !/badge_detail|gamecard/i.test(r.body)) return null;
+  const m = /Level\s+(\d+),\s*[\d,]+\s*XP/i.exec(r.body);
+  return m ? Number(m[1]) : 0;
+}
 /** продаж за сутки и минимальная цена по priceoverview из открытой сессии; null — площадка не ответила по этому предмету */
 async function dayVolume(s, acc, appid, hash, currencyId) {
   const r = await httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${appid}&currency=${currencyId}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy });
@@ -364,4 +379,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
