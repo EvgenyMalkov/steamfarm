@@ -1466,7 +1466,7 @@ function cardTargets() {
   for (const g of ((d && d.deals && d.deals.games) || []).slice(0, 60)) ids.add(Number(g.appid));
   for (const a of accounts) if (a.inv && a.inv.apps) for (const id of Object.keys(a.inv.apps)) ids.add(Number(id));
   ids.delete(440); ids.delete(730);
-  return [...ids].filter((id) => id > 0);
+  return [...ids].filter((id) => id > 0 && cardNames[id] && cardNames[id].length);   // история продаж спрашивается по точному названию карточки
 }
 /** аккаунты-«разведчики» с кошельком в нужной валюте: сначала те, у кого площадка открыта и кто давно не ходил; занятые в задании не берём */
 function scoutCandidates(cur) {
@@ -1489,8 +1489,9 @@ async function scoutOpen(cur) {
   return null;
 }
 /**
- * Курс Steam и цены ключа/билета TF2: один и тот же ключ стоит N рублей у аккаунта с рублёвым кошельком и M единиц у аккаунта
- * с кошельком в другой валюте — отношение и есть внутренний курс площадки.
+ * Курс Steam и цены ключа/билета TF2 по истории продаж: ключ за последние двое суток продавался в среднем за N рублей у аккаунта
+ * с рублёвым кошельком и за M единиц у аккаунта с кошельком в другой валюте — отношение и есть внутренний курс площадки.
+ * Поиск площадки и priceoverview сессиям фермы отвечают 429, история продаж — отвечает.
  */
 async function measureSteamFx() {
   const KEY = 'Mann Co. Supply Crate Key', TICKET = 'Tour of Duty Ticket', q = {}, tf2 = { ...(mdb.tf2 || {}) };
@@ -1498,16 +1499,14 @@ async function measureSteamFx() {
     const sc = await scoutOpen(cur);
     if (!sc) { log(`  курс Steam: нет свободного аккаунта с кошельком ${cur}`); continue; }
     try {
-      const k = await ops.itemQuote(sc.s, sc.acc, 440, KEY, WCUR[cur][0]);
-      if (k && k.low > 0 && CUR_BY_ID[k.cur] === cur) q[cur] = k.low / 100;
-      else log(`  курс Steam: цена ключа в ${cur} не получена${k ? ` (ответ в валюте №${k.cur})` : ''}`);
+      const k = await ops.priceHistory(sc.s, sc.acc, 440, KEY, 2);
+      if (k && k.median > 0 && k.sales >= 20) q[cur] = k.median;
+      else log(`  курс Steam: история продаж ключа в ${cur} не получена`);
       if (cur === 'RUB' && q.RUB) {
+        tf2.key = { rub: r2(q.RUB), sales: k.day, at: Date.now() };
         await farm.sleep(SCOUT_PACE);
-        const v = await ops.dayVolume(sc.s, sc.acc, 440, KEY, 5).catch(() => null);
-        tf2.key = { rub: q.RUB, sales: v ? v.volume : 0, at: Date.now() };
-        await farm.sleep(SCOUT_PACE);
-        const t = await ops.itemQuote(sc.s, sc.acc, 440, TICKET, 5).catch(() => null);
-        if (t && t.low > 0 && CUR_BY_ID[t.cur] === 'RUB') tf2.ticket = { rub: t.low / 100, sales: 0, at: Date.now() };
+        const t = await ops.priceHistory(sc.s, sc.acc, 440, TICKET, 2).catch(() => null);
+        if (t && t.median > 0) tf2.ticket = { rub: r2(t.median), sales: t.day, at: Date.now() };
       }
     } catch (e) { log(`  курс Steam, ${cur}: ${e.message || e}`); if (/сессия не принята|429/.test(String(e.message))) scoutBad.add(sc.acc.login); }
     finally { farm.closeSession(sc.s); }
@@ -1518,7 +1517,7 @@ async function measureSteamFx() {
   const steam = {};
   for (const [cur, v] of Object.entries(q)) if (cur !== 'RUB' && v > 0) steam[cur] = q.RUB / v;
   if (Object.keys(steam).length) { fx.steam = { ...(fx.steam || {}), ...steam }; fx.steamAt = Date.now(); fx.steamSrc = 'own'; writeJson(FX_FILE, fx); }
-  log(`Курс Steam (свой замер по ключу TF2, ${q.RUB} ₽): ${Object.entries(steam).map(([c, v]) => `1 ${c} = ${+v.toPrecision(4)} ₽`).join(', ') || 'другие валюты не получены'}`);
+  log(`Курс Steam (свой замер по продажам ключа TF2, ${r2(q.RUB)} ₽): ${Object.entries(steam).map(([c, v]) => `1 ${c} = ${+v.toPrecision(4)} ₽`).join(', ') || 'другие валюты не получены'}`);
   save();
   return true;
 }
@@ -1538,7 +1537,6 @@ async function marketProbe(cur) {
     await one('страница площадки', 'https://steamcommunity.com/market/', {});
     await one('поиск: с заголовком', SEARCH, { headers: { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' } });
     await one('поиск: без заголовка', SEARCH, {});
-    await one('поиск: как браузер', SEARCH, { headers: { 'x-valve-request-type': 'queryAction', Accept: '*/*', Referer: 'https://steamcommunity.com/market/search?appid=440', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
     await one('история продаж (только для вошедших)', `https://steamcommunity.com/market/pricehistory/?appid=440&market_hash_name=${encodeURIComponent(KEY)}`, {});
     await one('priceoverview', `https://steamcommunity.com/market/priceoverview/?appid=440&currency=${WCUR[cur][0]}&market_hash_name=${encodeURIComponent(KEY)}`, {});
     const pool = marketProxies().filter((p) => p !== sc.acc.proxy).sort(() => Math.random() - 0.5).slice(0, 3);
@@ -1549,18 +1547,19 @@ async function marketProbe(cur) {
   log('Проба площадки: ' + out.tests.map((t) => `${t.name} — ${t.error || t.status}`).join('; '));
   return out;
 }
-/** одна игра из-под открытой сессии: все карточки одним запросом, продажи за сутки по трём карточкам, история за 30 дней по одной */
+/** одна игра из-под открытой сессии: история продаж двух карточек набора — продажи за сутки, за 30 дней и цена настоящих продаж */
 async function scanGame(sc, id) {
-  const cards = await ops.gameCards(sc.s, sc.acc, id, WCUR[sc.cur] ? WCUR[sc.cur][0] : 0);
-  if (!cards.length) return { n: 0 };
-  const cur = CUR_BY_ID[cards[0].cur] || sc.cur, priced = cards.filter((c) => c.low > 0), soft = (e) => { if (/429|сессия не принята/.test(String(e.message))) throw e; return null; };
-  const vols = [];
-  for (const c of cards.slice(0, 3)) { await farm.sleep(SCOUT_PACE); const v = await ops.dayVolume(sc.s, sc.acc, 753, c.hash, WCUR[cur][0]).catch(soft); if (v) vols.push(v.volume); }
-  await farm.sleep(SCOUT_PACE);
-  const h = await ops.priceHistory(sc.s, sc.acc, 753, cards[0].hash).catch(soft);
-  const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
-  return { n: cards.length, cur, names: cards.map((c) => c.hash), low: priced.length ? avg(priced.map((c) => c.low)) / 100 : null, minLow: priced.length ? Math.min(...priced.map((c) => c.low)) / 100 : null,
-    sell: Math.round(avg(cards.map((c) => c.sell))), vol: vols.length ? avg(vols) : null, sales30: h ? h.sales : null, med30: h ? h.median : null };
+  const names = cardNames[id] || [];
+  if (!names.length) return { n: 0 };
+  const soft = (e) => { if (/429|сессия не принята/.test(String(e.message))) throw e; return null; }, avg = (a) => a.reduce((x, y) => x + y, 0) / a.length, hs = [];
+  for (const hash of [...new Set([names[0], names[Math.floor(names.length / 2)]])]) {
+    if (hs.length || hash !== names[0]) await farm.sleep(SCOUT_PACE);
+    const x = await ops.priceHistory(sc.s, sc.acc, 753, hash).catch(soft);
+    if (x) hs.push(x);
+  }
+  if (!hs.length) throw new Error('история продаж не получена');
+  const meds = hs.map((x) => x.median).filter((v) => v != null);
+  return { n: names.length, cur: sc.cur, names, low: meds.length ? avg(meds) : null, minLow: null, sell: null, vol: avg(hs.map((x) => x.day)), sales30: Math.round(avg(hs.map((x) => x.sales))), med30: meds.length ? avg(meds) : null };
 }
 /**
  * Фоновый сбор: несколько аккаунтов с кошельком в основной валюте параллельно обходят нужные игры.
@@ -1569,7 +1568,7 @@ async function scanGame(sc, id) {
 async function collectCards(why) {
   if (cardsRun.running) return { error: 'Сбор цен карточек уже идёт' };
   const ids = cardTargets();
-  if (!ids.length) return { error: 'Нет игр для сбора — сначала обнови данные рынка' };
+  if (!ids.length) return { error: 'Нет игр с известными названиями карточек — сначала обнови данные рынка' };
   const base = CFG.walletCurrency || 'RUB';
   if (!process.env.FARM_FAKE && !scoutCandidates(base).length) return { error: `Нет проверенного аккаунта с кошельком ${base}, из-под которого можно спросить площадку — сначала проверь аккаунты` };
   Object.assign(cardsRun, { running: true, done: 0, total: ids.length, ok: 0, fail: 0, startedAt: Date.now(), finishedAt: 0, games: ids.length, note: '', scouts: 0 });
@@ -1605,7 +1604,6 @@ async function collectCards(why) {
     let games = 0; const minSeen = {};
     for (const [id, g] of Object.entries(got)) {
       if (!g || !g.n) continue;
-      cardNames[id] = g.names;
       if (g.minLow != null) minSeen[g.cur] = Math.min(minSeen[g.cur] ?? Infinity, g.minLow);
       if (g.low == null) continue;
       const perDay = g.vol != null ? g.vol : g.sales30 != null ? g.sales30 / 30 : 0;
@@ -1620,7 +1618,7 @@ async function collectCards(why) {
     Object.assign(cardsRun, { running: false, finishedAt: Date.now(), note: halted || cardsRun.note });
     log(`Карточки: сбор с площадки закончен — игр с данными ${games} из ${ids.length}, аккаунтов-разведчиков ${cardsRun.scouts}, сбоев ${cardsRun.fail}${halted ? '; ' + halted : ''}`);
   })().catch((e) => { Object.assign(cardsRun, { running: false, finishedAt: Date.now(), note: String(e.message || e) }); log('Карточки: сбор с площадки упал — ' + (e.message || e)); });
-  return { ok: true, msg: `Собираю с площадки цены и продажи карточек по ${ids.length} играм — это 10–20 минут` };
+  return { ok: true, msg: `Собираю с площадки историю продаж карточек по ${ids.length} играм — около ${Math.max(1, Math.round(ids.length * 2 * 4 / 60 / (Number(CFG.cardScouts) || 4)))} мин` };
 }
 const cardsDue = () => !process.env.FARM_FAKE && CFG.cardsEveryHours > 0 && !cardsRun.running && !marketRunning && Date.now() - (cardsRun.finishedAt || cardsRun.startedAt || Object.values(liquidity).filter((l) => l.src === 'own').reduce((m, l) => Math.max(m, l.at), 0)) > CFG.cardsEveryHours * 3600e3 && marketData().d;
 setTimeout(() => { if (cardsDue()) collectCards('после запуска'); }, 120e3).unref();
@@ -1628,7 +1626,7 @@ setInterval(() => { if (cardsDue()) collectCards('по расписанию'); }
 function cardsPanel() {
   const own = Object.values(liquidity).filter((l) => l.src === 'own'), last = own.reduce((m, l) => Math.max(m, l.at), 0);
   const state = cardsRun.running ? `идёт: ${nf(cardsRun.done)} из ${nf(cardsRun.total)} игр${cardsRun.fail ? `, сбоев ${nf(cardsRun.fail)}` : ''}` : own.length ? `игр с ценами ${nf(own.length)}, обновлено ${ago(last)}` : 'ещё не собирались';
-  return `<div class="panel" style="margin:12px 0"><div class="head"><div><b>Свои цены карточек</b> <span class="mut">· прямо с площадки Steam из-под своих аккаунтов: минимальная цена, число лотов, продажи за сутки и за 30 дней · ${state}</span></div>
+  return `<div class="panel" style="margin:12px 0"><div class="head"><div><b>Свои цены карточек</b> <span class="mut">· прямо с площадки Steam из-под своих аккаунтов: история продаж карточек — сколько купили за сутки и за 30 дней и по какой цене · ${state}</span></div>
 <form style="margin:0" onsubmit="post('/api/cards');return false"><button ${cardsRun.running ? 'disabled' : ''}>${cardsRun.running ? 'Собираю…' : 'Обновить цены карточек'}</button></form></div>
 ${cardsRun.note && !cardsRun.running ? `<p class="warn" style="margin:6px 0 0">${esc(cardsRun.note)}</p>` : ''}<p class="mut" style="margin:6px 0 0">Собираются карточки наборов из таблицы ниже, верхних игр списка и того, что лежит в инвентарях. Обновляется само раз в ${CFG.cardsEveryHours} ч. Заодно меряется курс Steam по цене ключа TF2 в каждой валюте кошельков.</p></div>`;
 }

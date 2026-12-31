@@ -335,15 +335,17 @@ async function itemQuote(s, acc, appid, hash, currencyId = 0) {
 }
 /** настоящие продажи предмета за последние days суток: {sales, median} — median в единицах валюты кошелька (не в минимальных) */
 function parseHistory(j, days = 30, nowMs = Date.now()) {
-  const from = nowMs - days * 86400e3, pr = []; let sales = 0;
+  const from = nowMs - days * 86400e3, pr = []; let sales = 0, day = 0;
   for (const row of (j && j.prices) || []) {
     const t = Date.parse(String(row[0]).slice(0, 11) + ' UTC'), n = Number(row[2]) || 0;
     if (!(t >= from) || !n) continue;
     sales += n; pr.push([Number(row[1]) || 0, n]);
+    const th = Date.parse(String(row[0]).slice(0, 11) + ' ' + (String(row[0]).slice(12, 14) || '00') + ':00 UTC');
+    if (th >= nowMs - 86400e3) day += n;          // последние сутки отдаются по часам
   }
   pr.sort((a, b) => a[0] - b[0]);
   let acc2 = 0, median = null; for (const [p, n] of pr) { acc2 += n; if (acc2 * 2 >= sales) { median = p; break; } }
-  return { sales, median };
+  return { sales, median, day };
 }
 async function priceHistory(s, acc, appid, hash, days = 30) {
   const r = await httpRequest(`https://steamcommunity.com/market/pricehistory/?appid=${appid}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: 'https://steamcommunity.com/market/' } });
