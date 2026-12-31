@@ -226,6 +226,8 @@ async function buyPackage(s, acc, subid, { country, maxTotal }) {
   const sessionid = cookieVal(s.cookie, 'sessionid');
   const token = (cookieVal(s.cookie, 'steamLoginSecure').split('||')[1]) || '';
   if (!token) throw new Error('покупка: в сессии нет токена доступа');
+  // 0. корзина могла остаться от прошлой оборвавшейся попытки — чистим, чтобы набор не лёг в неё дважды (ошибка очистки не мешает покупке)
+  try { await httpRequest(`https://api.steampowered.com/IAccountCartService/DeleteCart/v1/?access_token=${encodeURIComponent(token)}`, { proxy: acc.proxy, form: { input_json: '{}' } }); } catch { /* */ }
   // 1. в корзину
   const add = await httpRequest(`https://api.steampowered.com/IAccountCartService/AddItemsToCart/v1/?access_token=${encodeURIComponent(token)}`, { proxy: acc.proxy,
     form: { input_json: JSON.stringify({ user_country: country, items: [{ packageid: Number(subid) }], navdata: { domain: 'store.steampowered.com', controller: 'default', method: 'default', submethod: '', feature: '', depth: 1, countrycode: country, webkey: 0, is_client: false, curator_data: { clanid: 0, listid: 0 }, is_likely_bot: false, is_utm: false } }) } });
@@ -233,14 +235,14 @@ async function buyPackage(s, acc, subid, { country, maxTotal }) {
   if (add.status !== 200 || !addJ || !addJ.response) { dump('cart_add', `HTTP ${add.status}\n${add.body}`); throw new Error('покупка: не добавилось в корзину (HTTP ' + add.status + ')'); }
   // 2. начало оплаты
   const init = await httpRequest('https://checkout.steampowered.com/checkout/inittransaction/', { ...base, headers: { Referer: 'https://checkout.steampowered.com/checkout/?accountcart=1', Origin: 'https://checkout.steampowered.com' },
-    form: { gidShoppingCart: -1, gidReplayOfTransID: -1, bUseAccountCart: 1, PaymentMethod: 'steamaccount', abortPendingTransactions: 0, bHasCardInfo: 0, CardNumber: '', CardExpirationYear: '', CardExpirationMonth: '',
+    form: { gidShoppingCart: -1, gidReplayOfTransID: -1, bUseAccountCart: 1, PaymentMethod: 'steamaccount', abortPendingTransactions: 1, bHasCardInfo: 0, CardNumber: '', CardExpirationYear: '', CardExpirationMonth: '',
       FirstName: '', LastName: '', Address: '', AddressTwo: '', Country: country, City: '', State: '', PostalCode: '', Phone: '', ShippingFirstName: '', ShippingLastName: '', ShippingAddress: '', ShippingAddressTwo: '',
       ShippingCountry: country, ShippingCity: '', ShippingState: '', ShippingPostalCode: '', ShippingPhone: '', bIsGift: 0, GifteeAccountID: 0, GifteeEmail: '', GifteeName: '', GiftMessage: '', Sentiment: '', Signature: '',
       ScheduledSendOnDate: 0, BankAccount: '', BankCode: '', BankIBAN: '', BankBIC: '', TPBankID: '', BankAccountID: '', bSaveBillingAddress: 1, gidPaymentID: '', bUseRemainingSteamAccount: 1, bPreAuthOnly: 0, sessionid } });
   const initJ = tryJson(init.body);
   if (!initJ || initJ.success !== 1 || !initJ.transid) {
     dump('checkout_init', `HTTP ${init.status}\n${init.body}`);
-    const e = new Error('покупка: Steam не начал оплату' + (initJ ? ` (success=${initJ.success}, detail=${initJ.purchaseresultdetail})` : ` (HTTP ${init.status})`));
+    const e = new Error('покупка: Steam не начал оплату' + (initJ ? ` (success=${initJ.success}, detail=${initJ.purchaseresultdetail}${initJ.errorText || initJ.strErrorMessage ? ', ' + String(initJ.errorText || initJ.strErrorMessage).replace(/<[^>]+>/g, ' ').slice(0, 120) : ''}; поля: ${Object.keys(initJ).join(',').slice(0, 120)})` : ` (HTTP ${init.status})`));
     e.needFreshLogin = !!initJ && initJ.success === 2;   // Steam требует свежий вход по паролю
     throw e;
   }
