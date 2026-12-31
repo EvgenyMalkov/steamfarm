@@ -140,6 +140,22 @@ function login(acc, opts, useToken = true) {
  * opts: {scanOnly, onlyApps: [appid] | null, checkEveryMin, maxHoursPerGame, onState(text), shouldStop()}
  * Возвращает {drops: [{appid,name,remaining}], dropped, stopped?}
  */
+/** сколько карточек ещё выпадет в одной игре — со страницы самой игры (она знает это и про игру, которой нет в списке значков); null — не прочиталось */
+async function fetchGameDrops(steamid, cookie, proxy, appid) {
+  let url = `https://steamcommunity.com/profiles/${steamid}/gamecards/${appid}/?l=english`, r = null;
+  for (let hop = 0; hop < 4; hop++) {
+    r = await httpGet(url, { cookie, proxy });
+    if (![301, 302, 303, 307].includes(r.status) || !r.location) break;
+    const to = new URL(r.location, url);
+    if (to.hostname !== 'steamcommunity.com' || /\/login/i.test(to.pathname)) return null;
+    if (!to.searchParams.has('l')) to.searchParams.set('l', 'english');
+    url = to.toString();
+  }
+  if (!r || r.status !== 200) return null;
+  const m = /(\d+)\s+card drops? remaining/i.exec(r.body);
+  if (m) return Number(m[1]);
+  return /No card drops remaining/i.test(r.body) ? 0 : null;
+}
 async function farmSession(s, acc, opts) {
   const state = (t) => opts.onState && opts.onState(t);
   const only = opts.onlyApps && opts.onlyApps.length ? new Set(opts.onlyApps.map(Number)) : null;
@@ -158,9 +174,22 @@ async function farmSession(s, acc, opts) {
       const miss = [...only].filter((id) => !have.has(id));
       if (miss.length) { state(`первый запуск игр (${miss.length})`); s.user.gamesPlayed(miss.slice(0, 30)); await sleep(90000); s.user.gamesPlayed([]); await sleep(5000); }
     }
+    const known = new Map(); let readFails = 0;      // для купленных игр: последнее известное число карточек со страницы игры
     for (;;) {
       state('читаю значки');
-      drops = await fetchDrops(s.steamid, s.cookie, acc.proxy);
+      try { drops = await fetchDrops(s.steamid, s.cookie, acc.proxy); readFails = 0; }
+      catch (e) { if (!opts.prime || ++readFails > 6) throw e; await sleep(8000); }     // прокси моргнул — работаем по прошлым данным
+      if (opts.prime && only) {
+        // купленных игр может не быть в списке значков — спрашиваем страницу каждой игры
+        const listed = new Set(drops.map((g) => g.appid));
+        for (const id of only) {
+          if (listed.has(id)) continue;
+          let n = null; try { n = await fetchGameDrops(s.steamid, s.cookie, acc.proxy, id); } catch { /* */ }
+          if (n != null) known.set(id, n);
+          if (known.get(id) > 0) drops.push({ appid: id, name: 'игра ' + id, remaining: known.get(id) });
+          await sleep(1200);
+        }
+      }
       const mine = only ? drops.filter((g) => only.has(g.appid)) : drops;
       const total = mine.reduce((n, g) => n + g.remaining, 0);
       if (before != null && total < before) dropped += before - total;
@@ -207,4 +236,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
