@@ -166,13 +166,23 @@ async function farmSession(s, acc, opts) {
   const skipped = new Set();
   try {
     let before = null, current = null, since = 0;
-    // Только что купленная игра не появляется на странице значков, пока её ни разу не запускали (проверено 31.12.2026:
-    // игры на аккаунте есть, «5 card drops remaining» на странице игры, а в списке значков их нет). Поэтому сначала коротко «запускаем» нужные игры.
+    // Только что купленные игры: Steam не отдаёт карточки, пока в игре не наиграно 2 часа (правило для покупок, которые ещё можно вернуть).
+    // Проверено 31.12.2026: за 2 часа фарма по одной игре не выпало ни одной карточки. Поэтому сначала набираем по 2 часа во всех купленных играх сразу.
     if (opts.prime && only && !opts.scanOnly) {
-      let have = new Set();
-      try { have = new Set((await fetchDrops(s.steamid, s.cookie, acc.proxy)).map((g) => g.appid)); } catch { /* страница не ответила — запускаем все */ }
-      const miss = [...only].filter((id) => !have.has(id));
-      if (miss.length) { state(`первый запуск игр (${miss.length})`); s.user.gamesPlayed(miss.slice(0, 30)); await sleep(90000); s.user.gamesPlayed([]); await sleep(5000); }
+      const NEED = 125; let played = new Map();
+      try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); played = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), Number(x.playtime_forever) || 0])); } catch { /* время неизвестно — набираем полностью */ }
+      const need = [...only].filter((id) => (played.get(id) || 0) < NEED).slice(0, 30);
+      if (need.length) {
+        const mins = NEED - Math.min(...need.map((id) => played.get(id) || 0)), until = Date.now() + mins * 60000;
+        s.user.gamesPlayed(need);
+        while (Date.now() < until) {
+          state(`набираю 2 часа в ${need.length} играх сразу, осталось ${Math.ceil((until - Date.now()) / 60000)} мин`);
+          if (lost) throw new Error(lost);
+          if (opts.shouldStop && opts.shouldStop()) return { drops, dropped, stopped: true };
+          await sleep(5000);
+        }
+        s.user.gamesPlayed([]); await sleep(5000);
+      }
     }
     const known = new Map(); let readFails = 0;      // для купленных игр: последнее известное число карточек со страницы игры
     for (;;) {
