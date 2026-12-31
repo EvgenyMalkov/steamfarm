@@ -301,4 +301,63 @@ async function marketAccess(s, acc) {
 }
 
 const lastVolume = (hash) => (lastInfo.get(hash) || {}).volume || 0;
-module.exports = { webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+
+// ---------- площадка Steam после переделки (декабрь 2026): запросы самой страницы поиска ----------
+// Старый /market/search/render отдаёт 404. Страница ходит на /market/actions?q=Search с заголовком x-valve-request-type
+// и принимает только вошедших (без входа — 429). Цены приходят в валюте кошелька того, кто спрашивает.
+const MARKET_HEAD = { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' };
+/** одна страница поиска (30 строк): {total, items: [{hash, name, type, sell, buy, low, cur}]}; low — минимальные единицы валюты № cur */
+async function marketSearch(s, acc, { appid = 753, query = '', filters = {}, start = 0, currencyId = 0 } = {}) {
+  const qp = encodeURIComponent(JSON.stringify([{ appid, strQuery: query, filters, price: currencyId ? { eCurrency: currencyId } : {}, accessoryFilters: {}, start }]));
+  const r = await httpRequest(`https://steamcommunity.com/market/actions?q=Search&qp=${qp}`, { cookie: s.cookie, proxy: acc.proxy, headers: MARKET_HEAD });
+  if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
+  if (r.status === 401 || r.status === 403) throw new Error('площадка: сессия не принята (HTTP ' + r.status + ')');
+  const j = tryJson(r.body), d = j && (j.data || j);
+  if (!d || !Array.isArray(d.results)) { dump('marketsearch', `HTTP ${r.status}\n${r.body}`); throw new Error('поиск площадки: непонятный ответ (HTTP ' + r.status + ')'); }
+  return { total: Number(d.total_count) || 0, items: d.results.map((x) => ({ hash: x.strHash, name: (x.asset_description || {}).name || '', type: (x.asset_description || {}).type || '',
+    sell: Number(x.cSellOrders) || 0, buy: Number(x.cBuyOrders) || 0, low: parsePrice(x.strMinSellSubtotal), cur: Number(x.eCurrency) || 0 })).filter((x) => x.hash) };
+}
+/** все обычные (не металлические) карточки игры одним-двумя запросами */
+async function gameCards(s, acc, gameId, currencyId = 0) {
+  const filters = { Game: ['app_' + gameId], item_class: ['item_class_2'], cardborder: ['cardborder_0'] }, out = [];
+  for (let start = 0; start < 90; start += 30) {
+    const p = await marketSearch(s, acc, { appid: 753, filters, start, currencyId });
+    out.push(...p.items.filter((x) => x.hash.startsWith(gameId + '-')));
+    if (!p.items.length || start + 30 >= p.total) break;
+    await sleep(1500);
+  }
+  return out;
+}
+/** один предмет по точному названию (ключ и билет TF2): {low, sell, cur} или null */
+async function itemQuote(s, acc, appid, hash, currencyId = 0) {
+  const p = await marketSearch(s, acc, { appid, query: hash, currencyId });
+  return p.items.find((x) => x.hash === hash) || null;
+}
+/** настоящие продажи предмета за последние days суток: {sales, median} — median в единицах валюты кошелька (не в минимальных) */
+function parseHistory(j, days = 30, nowMs = Date.now()) {
+  const from = nowMs - days * 86400e3, pr = []; let sales = 0;
+  for (const row of (j && j.prices) || []) {
+    const t = Date.parse(String(row[0]).slice(0, 11) + ' UTC'), n = Number(row[2]) || 0;
+    if (!(t >= from) || !n) continue;
+    sales += n; pr.push([Number(row[1]) || 0, n]);
+  }
+  pr.sort((a, b) => a[0] - b[0]);
+  let acc2 = 0, median = null; for (const [p, n] of pr) { acc2 += n; if (acc2 * 2 >= sales) { median = p; break; } }
+  return { sales, median };
+}
+async function priceHistory(s, acc, appid, hash, days = 30) {
+  const r = await httpRequest(`https://steamcommunity.com/market/pricehistory/?appid=${appid}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: 'https://steamcommunity.com/market/' } });
+  if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
+  const j = tryJson(r.body);
+  if (!j || !j.success || !Array.isArray(j.prices)) { if (r.status !== 200) throw new Error('история продаж: HTTP ' + r.status); return null; }
+  return parseHistory(j, days);
+}
+/** продаж за сутки и минимальная цена по priceoverview из открытой сессии; null — площадка не ответила по этому предмету */
+async function dayVolume(s, acc, appid, hash, currencyId) {
+  const r = await httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${appid}&currency=${currencyId}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy });
+  if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
+  const j = tryJson(r.body);
+  if (!j || !j.success) return null;
+  return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
+}
+module.exports = { marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
