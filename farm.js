@@ -101,7 +101,7 @@ async function fetchDrops(steamid, cookie, proxy) {
  */
 function login(acc, opts, useToken = true) {
   return new Promise((resolve, reject) => {
-    const o = { autoRelogin: false, dataDirectory: opts.dataDir };
+    const o = { autoRelogin: !!opts.prime, dataDirectory: opts.dataDir };   // в долгом фарме купленных игр — входить заново самому
     if (acc.proxy) o[/^socks/i.test(acc.proxy) ? 'socksProxy' : 'httpProxy'] = acc.proxy;
     const user = new SteamUser(o);
     let settled = false, newToken = '';
