@@ -160,8 +160,13 @@ async function farmSession(s, acc, opts) {
   const state = (t) => opts.onState && opts.onState(t);
   const only = opts.onlyApps && opts.onlyApps.length ? new Set(opts.onlyApps.map(Number)) : null;
   let lost = null, gotItems = false;
-  const onErr = (e) => { lost = eres(e); }, onDisc = () => { lost = lost || 'связь потеряна'; }, onItems = (n) => { if (n > 0) gotItems = true; };
-  s.user.on('error', onErr); s.user.on('disconnected', onDisc); s.user.on('newItems', onItems);
+  let fatal = false, lostAt = 0, playing = [];
+  const onErr = (e) => { lost = eres(e); fatal = true; }, onDisc = () => { lost = lost || 'связь потеряна'; lostAt = lostAt || Date.now(); }, onItems = (n) => { if (n > 0) gotItems = true; };
+  // связь через прокси рвётся: steam-user сам входит заново — тогда продолжаем, а не бросаем многочасовой фарм
+  const onBack = () => { if (!fatal) { lost = null; lostAt = 0; try { if (playing.length) s.user.gamesPlayed(playing); } catch { /* */ } } };
+  const gone = () => !!lost && (fatal || Date.now() - lostAt > 5 * 60000);          // ждём возврата связи до 5 минут
+  const play = (ids) => { playing = ids; s.user.gamesPlayed(ids); };
+  s.user.on('error', onErr); s.user.on('disconnected', onDisc); s.user.on('newItems', onItems); s.user.on('loggedOn', onBack);
   let dropped = 0, drops = [];
   const skipped = new Set();
   try {
@@ -174,14 +179,14 @@ async function farmSession(s, acc, opts) {
       const need = [...only].filter((id) => (played.get(id) || 0) < NEED).slice(0, 30);
       if (need.length) {
         const mins = NEED - Math.min(...need.map((id) => played.get(id) || 0)), until = Date.now() + mins * 60000;
-        s.user.gamesPlayed(need);
+        play(need);
         while (Date.now() < until) {
           state(`набираю 2 часа в ${need.length} играх сразу, осталось ${Math.ceil((until - Date.now()) / 60000)} мин`);
-          if (lost) throw new Error(lost);
+          if (gone()) throw new Error(lost);
           if (opts.shouldStop && opts.shouldStop()) return { drops, dropped, stopped: true };
           await sleep(5000);
         }
-        s.user.gamesPlayed([]); await sleep(5000);
+        play([]); await sleep(5000);
       }
     }
     const known = new Map(); let readFails = 0;      // для купленных игр: последнее известное число карточек со страницы игры
@@ -208,7 +213,7 @@ async function farmSession(s, acc, opts) {
       const todo = mine.filter((g) => !skipped.has(g.appid));
       if (!todo.length) break;
       const next = current && todo.find((g) => g.appid === current.appid) || todo[0];
-      if (!current || current.appid !== next.appid) { current = next; since = Date.now(); s.user.gamesPlayed([next.appid]); }
+      if (!current || current.appid !== next.appid) { current = next; since = Date.now(); play([next.appid]); }
       else {
         if (next.remaining < current.remaining) since = Date.now();                       // карточка выпала — отсчёт заново
         else if (Date.now() - since > (opts.maxHoursPerGame || 8) * 3600e3) { skipped.add(next.appid); current = null; continue; } // игра не отдаёт карточки
@@ -219,7 +224,7 @@ async function farmSession(s, acc, opts) {
       gotItems = false;
       const until = Date.now() + (opts.checkEveryMin || 10) * 60000;
       while (Date.now() < until && !gotItems) {
-        if (lost) throw new Error(lost);
+        if (gone()) throw new Error(lost);
         if (opts.shouldStop && opts.shouldStop()) return { drops, dropped, stopped: true };
         await sleep(2000);
       }
@@ -228,7 +233,7 @@ async function farmSession(s, acc, opts) {
     return { drops, dropped };
   } finally {
     try { s.user.gamesPlayed([]); } catch { /* */ }
-    s.user.removeListener('error', onErr); s.user.removeListener('disconnected', onDisc); s.user.removeListener('newItems', onItems);
+    s.user.removeListener('error', onErr); s.user.removeListener('disconnected', onDisc); s.user.removeListener('newItems', onItems); s.user.removeListener('loggedOn', onBack);
   }
 }
 
