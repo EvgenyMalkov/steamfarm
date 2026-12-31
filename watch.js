@@ -101,6 +101,8 @@ function proxyGetReal(url, proxy, headers, hops = 0) {
       res.on('end', () => resolve({ status: res.statusCode, body: data }));
     });
     req.setTimeout(30000, () => req.destroy(new Error('timeout')));
+    const hard = setTimeout(() => req.destroy(new Error('timeout')), 60000);   // прокси может молча не соединиться: тогда сокета нет и обычный таймаут не сработает — сбор зависал навсегда
+    req.on('close', () => clearTimeout(hard));
     req.on('socket', (sock) => { if (!sock.listenerCount('error')) sock.on('error', () => {}); });   // обрыв соединения с прокси не должен ронять программу
     req.on('error', reject);
     req.end();
