@@ -320,6 +320,42 @@ function testProxies() {
   })().catch((e) => { proxyTest.running = false; proxyTest.finishedAt = Date.now(); log('Прокси: проверка упала — ' + (e.message || e)); });
   return { ok: true, msg: `Проверяю ${list.length} прокси` };
 }
+/**
+ * Удалить из списка прокси, которые не ответили при проверке, и пересадить их аккаунты на оставшиеся.
+ * Перед удалением каждый «мёртвый» адрес проверяется ещё раз; удалённые строки сохраняются в data/proxies-removed-….json.
+ */
+const proxyPrune = { running: false, done: 0, total: 0, removed: 0, revived: 0, moved: 0, finishedAt: 0, note: '' };
+function pruneProxies() {
+  if (running()) return { error: 'Идёт задание — удалить прокси можно после него' };
+  if (proxyTest.running || proxyPrune.running) return { error: 'Проверка прокси ещё идёт' };
+  const bad = proxies.filter(isBadProxy);
+  if (!bad.length) return { ok: true, msg: 'Неотвечающих прокси нет (или проверка ещё не запускалась)' };
+  Object.assign(proxyPrune, { running: true, done: 0, total: bad.length, removed: 0, revived: 0, moved: 0, finishedAt: 0, note: '' });
+  log(`Прокси: перепроверяю ${bad.length} неотвечающих перед удалением`);
+  (async () => {
+    let i = 0; const dead = [];
+    await Promise.all(Array.from({ length: Math.min(150, bad.length) }, async () => {
+      while (i < bad.length) {
+        const p = bad[i++]; let ok = false;
+        try { const r = await farm.httpRequest('https://steamcommunity.com/robots.txt', { proxy: p, timeout: 15000 }); ok = r.status > 0 && r.status < 500; } catch { /* */ }
+        if (ok) { proxyHealth.by[p] = { ok: true, ms: 0 }; proxyPrune.revived++; } else dead.push(p);
+        proxyPrune.done++;
+      }
+    }));
+    if (running()) { Object.assign(proxyPrune, { running: false, finishedAt: Date.now(), note: 'началось задание — удаление отменено' }); return; }
+    const left = proxies.length - dead.length;
+    if (left < 50) { Object.assign(proxyPrune, { running: false, finishedAt: Date.now(), note: `осталось бы только ${left} прокси — удаление отменено` }); log('Прокси: ' + proxyPrune.note); return; }
+    const gone = new Set(dead), moved = accounts.filter((a) => gone.has(a.proxyBase || a.proxy)).length;
+    writeJson(path.join(DATA, `proxies-removed-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`), dead);
+    proxies = proxies.filter((p) => !gone.has(p)); writeJson(PROXY_FILE, proxies);
+    for (const p of dead) delete proxyHealth.by[p];
+    writeJson(PROXY_HEALTH_FILE, proxyHealth);
+    assignProxies(false); flush();
+    Object.assign(proxyPrune, { running: false, finishedAt: Date.now(), removed: dead.length, moved });
+    log(`Прокси: удалено ${dead.length} неотвечающих (ожили при перепроверке и оставлены: ${proxyPrune.revived}), осталось ${proxies.length}; пересажено аккаунтов ${moved}, теперь в среднем ${Math.round(accounts.length / proxies.length)} аккаунтов на прокси`);
+  })().catch((e) => { Object.assign(proxyPrune, { running: false, finishedAt: Date.now(), note: String(e.message || e) }); log('Прокси: удаление упало — ' + (e.message || e)); });
+  return { ok: true, msg: `Перепроверяю ${bad.length} неотвечающих прокси и удаляю те, что снова не ответят` };
+}
 /** пересадить аккаунты с неотвечающих прокси на рабочие (остальные аккаунты не трогаются) */
 function fixProxies() {
   if (running()) return { error: 'Идёт задание — пересадить можно после него' };
@@ -2232,6 +2268,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/cards') out = await collectCards('по кнопке');
       else if (u.pathname === '/api/proxies/test') out = testProxies();
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
+      else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {
@@ -2253,7 +2290,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/accounts') return send(200, 'text/html; charset=utf-8', pageAccounts(u.searchParams));
     if (u.pathname === '/accounts.csv') { res.setHeader('Content-Disposition', 'attachment; filename="accounts.csv"'); return send(200, 'text/csv; charset=utf-8', accountsCsv(u.searchParams)); }
     if (u.pathname === '/account') return send(200, 'text/html; charset=utf-8', pageAccount(u.searchParams));
-    if (u.pathname === '/api/status') return send(200, 'application/json', JSON.stringify({ job: jobView(), market: marketRunning, cards: cardsRun.running ? { done: cardsRun.done, total: cardsRun.total, fail: cardsRun.fail, scouts: cardsRun.scouts } : false, proxies: proxyTest.startedAt ? { running: proxyTest.running, done: proxyTest.done, total: proxyTest.total, ok: proxyTest.ok, bad: proxyTest.bad, slow: proxyTest.slow, median: proxyTest.median, p90: proxyTest.p90, onBad: proxyTest.onBad } : false, version: VERSION }));
+    if (u.pathname === '/api/status') return send(200, 'application/json', JSON.stringify({ job: jobView(), market: marketRunning, cards: cardsRun.running ? { done: cardsRun.done, total: cardsRun.total, fail: cardsRun.fail, scouts: cardsRun.scouts } : false, proxies: proxyTest.startedAt ? { running: proxyTest.running, done: proxyTest.done, total: proxyTest.total, ok: proxyTest.ok, bad: proxyTest.bad, slow: proxyTest.slow, median: proxyTest.median, p90: proxyTest.p90, onBad: proxyTest.onBad } : false, prune: proxyPrune.total ? proxyPrune : false, proxyCount: proxies.length, version: VERSION }));
     if (u.pathname === '/ops' || u.pathname === '/log') return send(200, 'text/html; charset=utf-8', pageOps(u.searchParams));
     if (u.pathname === '/settings') return send(200, 'text/html; charset=utf-8', pageSettings());
     if (u.pathname === '/market') return send(200, 'text/html; charset=utf-8', pageMarket(u.searchParams));
