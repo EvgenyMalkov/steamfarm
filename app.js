@@ -2225,7 +2225,7 @@ setInterval(() => { if (!process.env.FARM_FAKE) checkUpdate(); }, 3600e3).unref(
 /** скачать новую версию во временную папку, проверить, подменить файлы и перезапуститься. Данные, импорт и настройки не трогаются */
 async function applyUpdate() {
   if (upd.busy) return { error: 'Обновление уже идёт' };
-  if (running() || marketRunning) return { error: 'Сейчас идёт задание или сбор рынка — обновись, когда они закончатся' };
+  if (running()) return { error: 'Сейчас идёт задание — обновись, когда оно закончится' };       // сбор рынка и цен карточек только читает — его можно прервать, после перезапуска он начнётся заново
   upd.busy = true;
   const tmp = path.join(DATA, 'update-tmp');
   try {
