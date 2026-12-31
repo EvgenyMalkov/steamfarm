@@ -697,7 +697,7 @@ function startTest(item, count, alsoLogins = []) {
   if (!pool.length && !also.length) return { error: item.kind === 'owned' ? 'Нет свободных аккаунтов с невыбитыми карточками этой игры' : `Нет свободных аккаунтов с балансом от ${nf(item.price * 1.02, 2)} ${item.cur || CFG.walletCurrency}. Сначала проверь аккаунты или заведи баланс.` };
   const list = [...also, ...pool.slice(0, Math.max(also.length ? 0 : 1, count))];
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
-    sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), results: {} };
+    sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), results: {} };
   tests.unshift(t); saveTests();
   const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, retry: false, worker: (acc, me) => testWorker(t, acc, me) });
   if (r.error) { tests.shift(); saveTests(); return r; }
@@ -719,7 +719,8 @@ async function testWorker(t, acc, me) {
     for (let i = 0; i < 10 && !s.user.wallet; i++) await farm.sleep(500);             // баланс приходит чуть позже входа
     const bal = () => (s.user.wallet ? s.user.wallet.balance : null);
     res.balStart = bal(); noteBalance(acc, res.balStart);
-    if (t.kind === 'sub') {
+    if (t.kind === 'sub' && (t.also || []).includes(acc.login)) { res.owned = true; res.note = 'набор куплен раньше — только фарм'; }   // этим аккаунтам покупка запрещена при любом ответе Steam
+    else if (t.kind === 'sub') {
       // перед покупкой сверяем вживую, нет ли игр набора на аккаунте: за уже купленное Steam деньги возьмёт, а карточек не даст
       state('сверка игр');
       try {
