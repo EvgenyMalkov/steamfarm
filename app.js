@@ -690,11 +690,12 @@ function eligible(item) {
   return base.filter((a) => a.wallet && a.wallet.currency === cur && a.wallet.balance >= item.price * 1.02 && !(ids.length && has(a) === ids.length))
     .sort((x, y) => { const hx = has(x), hy = has(y); return (hx < 0 ? ids.length + 0.5 : hx) - (hy < 0 ? ids.length + 0.5 : hy); });
 }
-function startTest(item, count) {
+function startTest(item, count, alsoLogins = []) {
   if (job && !job.finishedAt) return { error: 'Уже идёт задание — дождись его окончания' };
-  const pool = eligible(item);
-  if (!pool.length) return { error: item.kind === 'owned' ? 'Нет свободных аккаунтов с невыбитыми карточками этой игры' : `Нет свободных аккаунтов с балансом от ${nf(item.price * 1.02, 2)} ${item.cur || CFG.walletCurrency}. Сначала проверь аккаунты или заведи баланс.` };
-  const list = pool.slice(0, Math.max(1, count));
+  const also = accounts.filter((a) => alsoLogins.includes(a.login) && a.status === 'ok' && a.shared_secret && !inRunningTest().has(a.login));   // аккаунты, где набор уже куплен: им только фарм
+  const pool = eligible(item).filter((a) => !also.includes(a));
+  if (!pool.length && !also.length) return { error: item.kind === 'owned' ? 'Нет свободных аккаунтов с невыбитыми карточками этой игры' : `Нет свободных аккаунтов с балансом от ${nf(item.price * 1.02, 2)} ${item.cur || CFG.walletCurrency}. Сначала проверь аккаунты или заведи баланс.` };
+  const list = [...also, ...pool.slice(0, Math.max(also.length ? 0 : 1, count))];
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
     sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), results: {} };
   tests.unshift(t); saveTests();
@@ -726,9 +727,10 @@ async function testWorker(t, acc, me) {
         const have = new Set(((r && r.apps) || []).map((x) => Number(x.appid)));
         acc.apps = [...have].slice(0, 400); acc.appsAt = Date.now();
         const got = t.appids.filter((id) => have.has(Number(id))).length;
-        if (got === t.appids.length && got) { res.step = 'пропущен'; res.note = 'все игры набора уже есть на аккаунте — покупка не нужна'; saveTests(); return true; }
+        if (got === t.appids.length && got) { res.note = 'все игры набора уже есть на аккаунте — покупка не нужна, только фарм'; res.owned = true; saveTests(); }
         if (got) res.note = `на аккаунте уже есть ${got} из ${t.appids.length} игр набора — карточек будет меньше`;
       } catch (e) { res.note = 'список игр аккаунта получить не удалось — покупаю без сверки'; }
+      if (!res.owned) {
       state('покупка');
       const buy = () => ops.buyPackage(s, acc, t.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(t.price * 100 * (1 + CFG.maxOverpayPct / 100)) });
       let b;
@@ -742,6 +744,7 @@ async function testWorker(t, acc, me) {
       if (acc.salesBal != null) acc.salesBal = r2(acc.salesBal - res.spent);
       addLedger(acc, -res.spent, acc.wallet ? acc.wallet.balance : null, 'buy', `покупка «${t.name}»`);
       await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
+      }
     }
     const f = await farm.farmSession(s, acc, opts);
     res.dropped = f.dropped; saveTests();
@@ -2256,7 +2259,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/update') out = await applyUpdate();
       else if (u.pathname === '/api/test') {
         let item = null; try { item = JSON.parse(Buffer.from(String(body.item || ''), 'base64').toString('utf8')); } catch { /* */ }
-        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, Number(body.count) || 1) : { error: 'Не понял, что тестировать' };
+        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, Array.isArray(body.also) ? body.also.map(String) : []) : { error: 'Не понял, что тестировать' };
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
