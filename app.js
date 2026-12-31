@@ -1496,10 +1496,14 @@ async function scoutOpen(cur) {
 async function measureSteamFx() {
   const KEY = 'Mann Co. Supply Crate Key', TICKET = 'Tour of Duty Ticket', q = {}, tf2 = { ...(mdb.tf2 || {}) };
   for (const cur of ['RUB', ...walletRegions().map((r) => r.cur)]) {
-    const sc = await scoutOpen(cur);
+    let sc = await scoutOpen(cur);
     if (!sc) { log(`  курс Steam: нет свободного аккаунта с кошельком ${cur}`); continue; }
     try {
-      const k = await ops.priceHistory(sc.s, sc.acc, 440, KEY, 2);
+      let k = null;
+      for (let attempt = 0; attempt < 3 && !k; attempt++) {          // прокси бывают медленные: при обрыве пробуем другой аккаунт
+        try { k = await ops.priceHistory(sc.s, sc.acc, 440, KEY, 2); }
+        catch (e) { if (attempt === 2 || /429/.test(String(e.message))) throw e; farm.closeSession(sc.s); const next = await scoutOpen(cur); if (!next) throw e; sc = next; }
+      }
       if (k && k.median > 0 && k.sales >= 20) q[cur] = k.median;
       else log(`  курс Steam: история продаж ключа в ${cur} не получена`);
       if (cur === 'RUB' && q.RUB) {

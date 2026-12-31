@@ -348,7 +348,7 @@ function parseHistory(j, days = 30, nowMs = Date.now()) {
   return { sales, median, day };
 }
 async function priceHistory(s, acc, appid, hash, days = 30) {
-  const r = await httpRequest(`https://steamcommunity.com/market/pricehistory/?appid=${appid}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: 'https://steamcommunity.com/market/' } });
+  const r = await httpRequest(`https://steamcommunity.com/market/pricehistory/?appid=${appid}&market_hash_name=${encodeURIComponent(hash)}`, { cookie: s.cookie, proxy: acc.proxy, timeout: 75000, headers: { Referer: 'https://steamcommunity.com/market/' } });
   if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
   const j = tryJson(r.body);
   if (!j || !j.success || !Array.isArray(j.prices)) { if (r.status !== 200) throw new Error('история продаж: HTTP ' + r.status); return null; }
