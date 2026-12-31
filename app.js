@@ -1522,6 +1522,33 @@ async function measureSteamFx() {
   save();
   return true;
 }
+/** проба площадки из-под одного аккаунта: какие запросы Steam принимает от сессий фермы и через какие прокси. Ничего не меняет. */
+async function marketProbe(cur) {
+  const sc = await scoutOpen(cur);
+  if (!sc) return { error: `нет свободного аккаунта с кошельком ${cur}` };
+  const out = { cur, proxy: sc.acc.proxy ? 'есть' : 'нет', tests: [] }, KEY = 'Mann Co. Supply Crate Key';
+  const qp = encodeURIComponent(JSON.stringify([{ appid: 440, strQuery: KEY, filters: {}, price: { eCurrency: WCUR[cur][0] }, accessoryFilters: {}, start: 0 }]));
+  const SEARCH = `https://steamcommunity.com/market/actions?q=Search&qp=${qp}`;
+  const one = async (name, url, opts) => {
+    try { const r = await farm.httpRequest(url, { cookie: sc.s.cookie, proxy: sc.acc.proxy, ...opts }); out.tests.push({ name, status: r.status, len: r.body.length, head: r.body.slice(0, 140).replace(/\s+/g, ' '), logged: /g_steamID = "7656|"steamid":"7656|logout/i.test(r.body) }); }
+    catch (e) { out.tests.push({ name, error: String(e.message || e) }); }
+    await farm.sleep(1500);
+  };
+  try {
+    await one('страница площадки', 'https://steamcommunity.com/market/', {});
+    await one('поиск: с заголовком', SEARCH, { headers: { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' } });
+    await one('поиск: без заголовка', SEARCH, {});
+    await one('поиск: как браузер', SEARCH, { headers: { 'x-valve-request-type': 'queryAction', Accept: '*/*', Referer: 'https://steamcommunity.com/market/search?appid=440', 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+    await one('история продаж (только для вошедших)', `https://steamcommunity.com/market/pricehistory/?appid=440&market_hash_name=${encodeURIComponent(KEY)}`, {});
+    await one('priceoverview', `https://steamcommunity.com/market/priceoverview/?appid=440&currency=${WCUR[cur][0]}&market_hash_name=${encodeURIComponent(KEY)}`, {});
+    const pool = marketProxies().filter((p) => p !== sc.acc.proxy).sort(() => Math.random() - 0.5).slice(0, 3);
+    for (let i = 0; i < pool.length; i++) await one(`поиск: другой прокси ${i + 1}`, SEARCH, { proxy: pool[i], headers: { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' } });
+    for (let i = 0; i < pool.length; i++) await one(`priceoverview без входа: другой прокси ${i + 1}`, `https://steamcommunity.com/market/priceoverview/?appid=440&currency=5&market_hash_name=${encodeURIComponent(KEY)}`, { proxy: pool[i], cookie: '' });
+  } finally { farm.closeSession(sc.s); }
+  out.limited = !!sc.acc.limited; out.market = sc.acc.market ? { known: !!sc.acc.market.known, allowed: !!sc.acc.market.allowed } : null;
+  log('Проба площадки: ' + out.tests.map((t) => `${t.name} — ${t.error || t.status}`).join('; '));
+  return out;
+}
 /** одна игра из-под открытой сессии: все карточки одним запросом, продажи за сутки по трём карточкам, история за 30 дней по одной */
 async function scanGame(sc, id) {
   const cards = await ops.gameCards(sc.s, sc.acc, id, WCUR[sc.cur] ? WCUR[sc.cur][0] : 0);
@@ -2123,6 +2150,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
       else if (u.pathname === '/api/reassign') { if (running()) out = { error: 'Идёт задание — прокси можно перераспределить после него' }; else { assignProxies(true); flush(); log('Прокси перераспределены'); out = { ok: true, msg: 'Прокси перераспределены' }; } }
       else if (u.pathname === '/api/cards') out = await collectCards('по кнопке');
+      else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {
         out = { ok: true, msg: 'Сбор данных рынка запущен' };
         startMarket('по кнопке');
