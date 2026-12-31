@@ -150,6 +150,14 @@ async function farmSession(s, acc, opts) {
   const skipped = new Set();
   try {
     let before = null, current = null, since = 0;
+    // Только что купленная игра не появляется на странице значков, пока её ни разу не запускали (проверено 31.12.2026:
+    // игры на аккаунте есть, «5 card drops remaining» на странице игры, а в списке значков их нет). Поэтому сначала коротко «запускаем» нужные игры.
+    if (opts.prime && only && !opts.scanOnly) {
+      let have = new Set();
+      try { have = new Set((await fetchDrops(s.steamid, s.cookie, acc.proxy)).map((g) => g.appid)); } catch { /* страница не ответила — запускаем все */ }
+      const miss = [...only].filter((id) => !have.has(id));
+      if (miss.length) { state(`первый запуск игр (${miss.length})`); s.user.gamesPlayed(miss.slice(0, 30)); await sleep(90000); s.user.gamesPlayed([]); await sleep(5000); }
+    }
     for (;;) {
       state('читаю значки');
       drops = await fetchDrops(s.steamid, s.cookie, acc.proxy);

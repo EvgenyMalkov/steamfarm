@@ -507,7 +507,7 @@ function startCheck(scope, limit, x = {}) {
 }
 
 /** mode: 'scan' — только посчитать невыбитые карточки; 'farm' — выбивать */
-function startFarm(mode, limit, login) {
+function startFarm(mode, limit, login, appids) {
   let list = accounts.filter((a) => a.shared_secret && (login ? a.login === login : !a.limited && a.status !== 'error'));
   if (login) { /* один аккаунт по кнопке — без отсева */ }
   else if (mode === 'farm') list = list.filter((a) => a.dropsLeft == null || a.dropsLeft > 0);   // где карточек точно нет — не трогаем
@@ -515,7 +515,7 @@ function startFarm(mode, limit, login) {
   if (limit > 0) list = list.slice(0, limit);
   const scanOnly = mode !== 'farm';
   return runJob({ type: scanOnly ? 'Подсчёт невыбитых карточек' : 'Фарм карточек', list, conc: CFG.farmConcurrency, perProxy: scanOnly ? 1 : CFG.farmPerProxy, worker: async (acc, me) => {
-    const opts = { scanOnly, checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec,
+    const opts = { scanOnly, ...(login && appids && appids.length ? { onlyApps: appids, prime: true } : {}), checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec,
       onState: (t) => me.active.set(acc.login, t), shouldStop: () => me.stop };
     try {
       let r;
@@ -625,7 +625,7 @@ async function testWorker(t, acc, me) {
   const wc = (acc.wallet && acc.wallet.currency) || t.cur || CFG.walletCurrency;   // валюта кошелька этого аккаунта: в ней покупка, продажа и все суммы результата
   const res = t.results[acc.login] = { step: 'вход', spent: 0, dropped: 0, listed: 0, expected: 0, error: '', cur: wc };
   const state = (x) => { res.step = x; me.active.set(acc.login, x); };
-  const opts = { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec, checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, onlyApps: t.appids, onState: state, shouldStop: () => me.stop };
+  const opts = { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec, checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, onlyApps: t.appids, prime: t.kind === 'sub', onState: state, shouldStop: () => me.stop };
   if (process.env.FARM_FAKE) return fakeTest(t, acc, res, state, me);
   let s = null;
   try {
@@ -2177,7 +2177,7 @@ const server = http.createServer(async (req, res) => {
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
-      else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '');
+      else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '', Array.isArray(body.appids) ? body.appids.map(Number).filter(Boolean) : null);
       else if (u.pathname === '/api/tg/test') { const r = await tgSend('steamfarm: проверка связи. Оповещения о скидках будут приходить сюда.'); out = r.error ? r : { ok: true, msg: 'Сообщение отправлено — проверь Telegram' }; }
       else if (u.pathname === '/api/open') out = await openAccount(String(body.login || ''));
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
