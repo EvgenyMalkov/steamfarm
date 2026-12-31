@@ -1525,6 +1525,37 @@ async function measureSteamFx() {
   save();
   return true;
 }
+/** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
+async function dropsProbe(login, appids) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  if (job && !job.finishedAt) return { error: 'идёт задание' };
+  const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  const out = { limited: !!acc.limited, games: [] };
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    for (let i = 0; i < 10 && !s.user.wallet; i++) await farm.sleep(500);
+    out.balance = s.user.wallet ? s.user.wallet.balance : null;
+    let owned = new Map();
+    try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); owned = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), x.playtime_forever || 0])); out.ownedTotal = owned.size; } catch (e) { out.ownedError = String(e.message || e); }
+    try { const d = await farm.fetchDrops(s.steamid, s.cookie, acc.proxy); out.badgeGames = d.length; out.badgeDrops = d.filter((g) => appids.includes(g.appid)).map((g) => ({ appid: g.appid, remaining: g.remaining })); } catch (e) { out.badgesError = String(e.message || e); }
+    for (const id of appids) {
+      const g = { appid: id, owned: owned.has(id), playedMin: owned.get(id) ?? null };
+      try {
+        let url = `https://steamcommunity.com/profiles/${s.steamid}/gamecards/${id}/?l=english`, r = null;
+        for (let hop = 0; hop < 4; hop++) { r = await farm.httpGet(url, { cookie: s.cookie, proxy: acc.proxy }); if (![301, 302, 303, 307].includes(r.status) || !r.location) break; const to = new URL(r.location, url); if (to.hostname !== 'steamcommunity.com') break; if (!to.searchParams.has('l')) to.searchParams.set('l', 'english'); url = to.toString(); }
+        g.status = r.status;
+        const m = /progress_info_bold[^>]*>([^<]*)</.exec(r.body), h = /card_drop_info_header[^>]*>([^<]*)</.exec(r.body), b = /card_drop_info_body[^>]*>([\s\S]{0,400}?)<\/div>/.exec(r.body);
+        g.info = [m && m[1], h && h[1], b && b[1].replace(/<[^>]+>/g, ' ')].filter(Boolean).map((x) => x.replace(/\s+/g, ' ').trim()).join(' | ').slice(0, 400) || 'текста о карточках на странице нет';
+        g.cardsOnPage = (r.body.match(/badge_card_set_card/g) || []).length;
+      } catch (e) { g.error = String(e.message || e); }
+      out.games.push(g);
+      await farm.sleep(1500);
+    }
+  } finally { farm.closeSession(s); }
+  log('Проба карточек: ' + out.games.map((g) => `${g.appid} — ${g.owned ? 'есть' : 'нет'}, ${g.info || g.error}`).join('; ').slice(0, 600));
+  return out;
+}
 /** проба площадки из-под одного аккаунта: какие запросы Steam принимает от сессий фермы и через какие прокси. Ничего не меняет. */
 async function marketProbe(cur) {
   const sc = await scoutOpen(cur);
@@ -2152,6 +2183,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
       else if (u.pathname === '/api/reassign') { if (running()) out = { error: 'Идёт задание — прокси можно перераспределить после него' }; else { assignProxies(true); flush(); log('Прокси перераспределены'); out = { ok: true, msg: 'Прокси перераспределены' }; } }
       else if (u.pathname === '/api/cards') out = await collectCards('по кнопке');
+      else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {
         out = { ok: true, msg: 'Сбор данных рынка запущен' };
