@@ -2229,6 +2229,22 @@ function claimSummary() {
   for (const c of claimLog) { const k = c.name; const b = by[k] || (by[k] = { n: 0, lic: 0, welcome: 0, withItems: 0, items: {}, err: {}, last: 0 }); b.n++; if (c.licenses) b.lic++; if (c.welcome) b.welcome++; if (c.items.length) b.withItems++; for (const i of c.items) b.items[i] = (b.items[i] || 0) + 1; if (c.error) b.err[c.error.slice(0, 50)] = (b.err[c.error.slice(0, 50)] || 0) + 1; b.last = Math.max(b.last, c.at); }
   return by;
 }
+/** наборы из базы со свежими ценами радара: что даст каждый набор, если карточки сдать ботам или продать; сколько аккаунтов уже владеют играми */
+function packsPlan() {
+  const d = marketData(), packs = ((d && d.deals && d.deals.packs) || []).filter((p) => p.appids && p.price > 0);
+  const known = accounts.filter((a) => a.status === 'ok' && a.apps);
+  return { accountsKnown: known.length, packs: packs.map((p) => {
+    const games = (p.appids || []).map(Number).filter((id) => cardNames[id] && cardNames[id].length).map((id) => {
+      const list = cardNames[id].filter((h) => h && !/\(Foil\)/i.test(h) && !/^\d+-:/.test(h)), size = list.length, drops = Math.ceil(size / 2);
+      const days = Object.keys(watch.days).sort().slice(-4).reverse(); let v = null;
+      for (const h of list) { for (const dd of days) { const x = watch.days[dd]['753|' + h]; if (x && x[0] > 0) { v = x; break; } } if (v) break; }
+      return { appid: id, size, drops, price: v ? v[0] : null, bid: v ? v[1] : null, lots: v ? v[2] : null, have: known.filter((a) => a.apps.includes(id)).length };
+    });
+    const priced = games.filter((g) => g.price != null);
+    return { id: p.id, name: p.name, rub: p.price, disc: p.disc, ends: p.ends || 0, regions: Object.fromEntries(Object.entries(p.regions || {}).map(([c, r]) => [c, r && r.local])),
+      games, cards: games.reduce((n, g) => n + g.drops, 0), sets: r2(games.reduce((n, g) => n + g.drops / g.size, 0)), market: r2(priced.reduce((n, g) => n + g.drops * g.price / 1.15, 0)), unpriced: games.length - priced.length };
+  }) };
+}
 // ---------- хабы и продажа наборов ботам ----------
 // Хаб — свой аккаунт, на который обменами сводятся карточки с фермы. На хабе они складываются в полные наборы,
 // наборы сдаются ботам уровней за ключи TF2 (или самоцветы), остаток продаётся на площадке с одного кошелька.
@@ -3062,6 +3078,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number), consume: !!body.consume });
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
+      else if (u.pathname === '/api/packs/plan') out = packsPlan();
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''));
       else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0);
       else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, waitSec: Number(body.waitSec) || 90 });
