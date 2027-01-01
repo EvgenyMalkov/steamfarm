@@ -728,7 +728,8 @@ function eligible(item) {
   if (item.kind === 'owned') return base.filter((a) => (a.drops || []).some((g) => item.appids.includes(g.appid) && g.remaining > 0));
   const cur = item.cur || CFG.walletCurrency, ids = (item.appids || []).map(Number);
   const has = (a) => (a.apps ? ids.filter((id) => a.apps.includes(id)).length : -1);     // сколько игр набора уже на аккаунте; -1 — список игр ещё не читали
-  return base.filter((a) => a.wallet && a.wallet.currency === cur && a.wallet.balance >= item.price * 1.02 && !(ids.length && has(a) === ids.length))
+  const priceFor = (a) => (item.prices ? item.prices[a.wallet.currency] : a.wallet.currency === cur ? item.price : null);      // набор с ценами по регионам подходит кошельку в любой из этих валют
+  return base.filter((a) => a.wallet && priceFor(a) > 0 && a.wallet.balance >= priceFor(a) * 1.02 && !(ids.length && has(a) === ids.length))
     .sort((x, y) => { const hx = has(x), hy = has(y); return (hx < 0 ? ids.length + 0.5 : hx) - (hy < 0 ? ids.length + 0.5 : hy); });
 }
 function startTest(item, count, alsoLogins = [], fastLogins = []) {
@@ -741,7 +742,7 @@ function startTest(item, count, alsoLogins = [], fastLogins = []) {
   const onlyFarm = alsoLogins.length > 0 && !(count > 0);
   if (onlyFarm && !also.length) return { error: 'Ни один из указанных аккаунтов сейчас не доступен для фарма — новых покупок не делаю' };
   const list = onlyFarm ? also : [...also, ...pool.slice(0, Math.max(1, count))];
-  const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
+  const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, prices: item.prices || null, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
     sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), fast: fastLogins, results: {} };
   tests.unshift(t); saveTests();
   const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, retry: false, worker: (acc, me) => testWorker(t, acc, me) });
@@ -778,7 +779,7 @@ async function testWorker(t, acc, me) {
       } catch (e) { res.note = 'список игр аккаунта получить не удалось — покупаю без сверки'; }
       if (!res.owned) {
       state('покупка');
-      const buy = () => ops.buyPackage(s, acc, t.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(t.price * 100 * (1 + CFG.maxOverpayPct / 100)) });
+      const buy = () => ops.buyPackage(s, acc, t.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(((t.prices && t.prices[wc]) || t.price) * 100 * (1 + CFG.maxOverpayPct / 100)) });
       let b;
       try { b = await buy(); } catch (e) {
         if (!e.needFreshLogin) throw e;
@@ -1174,7 +1175,7 @@ function schemesList() {
   const mk = (o) => ({ ...o, profit: o.out - o.cost, pct: o.cost ? Math.round((o.out / o.cost - 1) * 100) : null });
   const list = [
     mk({ id: 'nuk', name: 'Набор NukGames → фарм → продажа карточек', how: 'Купить набор из 4 игр за 21 ₽ → 2 часа прогрева и около 12 часов фарма → 17 карточек → продать на площадке. Карточки с фарма продаются и передаются сразу.', cost: NUK_ITEM.price, out: nukOut,
-      fit: `${nf(rubAcc.filter((x) => !nukHave.has(x.login)).length)} рублёвых акк. с балансом от 21 ₽; уже куплен на ${nf(nukHave.size)}`, time: '≈14 часов на аккаунт, аккаунты идут параллельно', traffic: '≈3 МБ на аккаунт', state: ['покупка и фарм работают; продажа ещё не проверена', 'warn'],
+      fit: `${Object.entries(nukFit(nukHave)).map(([c, v]) => `${c}: ${nf(v.n)} акк. (набор ${nf(v.rub, 1)} ₽)`).join(' · ') || 'нет аккаунтов с нужным балансом'}; уже куплен на ${nf(nukHave.size)}`, time: '≈14 часов на аккаунт, аккаунты идут параллельно', traffic: '≈3 МБ на аккаунт', state: ['покупка и фарм работают; продажа ещё не проверена', 'warn'],
       note: 'Выход — по сегодняшним ценам радара; по истории цены этих карточек год почти не менялись. Продавать не больше 20–30 штук каждой карточки в день. Скидка 90 % на набор, вероятно, до конца распродажи.', action: '#nuk' }),
     mk({ id: 'cs2', name: 'Значок CS2', how: 'Купить на площадке 5 карточек CS2 → скрафтить значок → карточка распродажи, фон и смайлик (их — в 200 самоцветов).', cost: cs2Cost, out: (saleOn ? sale : 0) + 200 * gem,
       fit: `${nf(t.ready)} акк. с открытой площадкой, ${nf(t.readyCrafts)} значков; сейчас работает только на рублёвых кошельках`, time: 'минуты на аккаунт', traffic: '≈0,1 МБ на аккаунт', state: saleOn ? ['работает', 'ok'] : ['распродажа кончилась — в минус', 'bad'],
@@ -1182,7 +1183,8 @@ function schemesList() {
     mk({ id: 'free', name: 'Бесплатные раздачи', how: 'Взять бесплатную лицензию на всех аккаунтах, при необходимости «зайти в игру» и забрать предмет или карточку.', cost: 0, out: 0,
       fit: `${nf(okAcc.length)} акк.`, time: 'минуты на аккаунт', traffic: '≈0,05 МБ на аккаунт', state: ['сейчас раздач нет — ждём разведку', ''], note: 'Массовая команда готова. Последняя подходящая раздача — World of Warships, закрылась 25 декабря.', action: '#claim' }),
   ];
-  return { list, at: watch.at, saleOn, gem, sale, nukOut, nukKnown, rubAcc: rubAcc.length, nukHave: nukHave.size };
+  const fit = nukFit(nukHave);
+  return { list, at: watch.at, saleOn, gem, sale, nukOut, nukKnown, rubAcc: rubAcc.length, nukHave: nukHave.size, nukFit: fit, nukAll: Object.values(fit).reduce((n, v) => n + v.n, 0) };
 }
 // ---------- радар цен: ежедневный снимок цен и продаж по нашим предметам и по всем играм, чьи карточки программа знает ----------
 // Запросы идут из-под своих рублёвых аккаунтов через их прокси (адрес priceoverview, ответ — сотни байт), до 150 на аккаунт: домашний адрес не трогается.
@@ -1201,7 +1203,15 @@ const NUK = {
   562360: { drops: 5, cards: ['Mikoyevich', 'Polikarnovich', 'VDK-697 (Trading Card)', 'Sukhonev', 'Yakolovski', 'Grigoseyev', 'Tupoleyev', 'Stenovich', 'Mikochkin'] },
   636150: { drops: 4, cards: ['The shooter ship', 'The ramming ship', "The huntress's car", 'The tank ship', 'The asteroids', 'The huntress', 'The cop ship', 'The follower ship'] },
 };
-const NUK_ITEM = { kind: 'sub', subid: 96994, name: 'NukGames Pack', price: 21, cur: 'RUB', disc: 90, appids: [636150, 562360, 539720, 438480], games: 4, rev: 0, profit: 0 };
+// Цена набора по регионам на 01.01.2027 (скидка 90 %), из магазина Steam: в рублях по курсу площадки это 21–31 ₽.
+const NUK_PRICES = { RUB: 21, IDR: 4899, UAH: 13, JPY: 60, VND: 7500 };
+const NUK_ITEM = { kind: 'sub', subid: 96994, name: 'NukGames Pack', price: 21, prices: NUK_PRICES, cur: 'RUB', disc: 90, appids: [636150, 562360, 539720, 438480], games: 4, rev: 0, profit: 0 };
+/** аккаунты, которым хватает на набор, по валютам: {RUB: {n, rub — цена набора в рублях}, ...} */
+function nukFit(skip = new Set()) {
+  const o = {};
+  for (const a of accounts) { if (a.status !== 'ok' || !a.wallet || skip.has(a.login)) continue; const p = NUK_PRICES[a.wallet.currency]; if (p && a.wallet.balance >= p * 1.02) { const x = o[a.wallet.currency] || (o[a.wallet.currency] = { n: 0, rub: toRub(p, a.wallet.currency) || p }); x.n++; } }
+  return o;
+}
 const WATCH_FULL = new Set(Object.keys(NUK).map(Number));      // игры набора NukGames: следим за каждой карточкой
 // Большие распродажи: перед ними и в первые дни дешёвые карточки скупают под значки, а скины и ключи дешевеют — люди продают их ради денег на игры.
 // Даты 2027 Valve ещё не объявляла: это окна по образцу 2026 года.
@@ -1330,10 +1340,10 @@ function pageScheme() {
   const key = radarPrice('Mann Co. Supply Crate Key', 440);
   const body = `<h1>Деньги</h1>
 <p class="sub">На кошельках ${nf(t.total)} ₽. Задача — превращать их в товар, который можно собрать на один аккаунт и продать: карточки, самоцветы, ключи TF2.</p>
-<div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(sl.rubAcc), 'рублёвых аккаунтов с балансом от 21 ₽')}${card(nf(sl.nukHave), `аккаунтов с набором NukGames · выбито карточек ${nf(nukDropped)}`, sl.nukHave ? 'ok' : '')}${card(nf(c.crafts), `значков CS2 скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}${card(key ? nf(key, 2) + ' ₽' : '—', 'ключ TF2 на площадке — в нём выводим')}</div>
+<div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(sl.nukAll), `аккаунтов, которым хватает на NukGames · ${Object.entries(sl.nukFit).map(([c, v]) => c + ' ' + nf(v.n)).join(', ')}`)}${card(nf(sl.nukHave), `аккаунтов с набором NukGames · выбито карточек ${nf(nukDropped)}`, sl.nukHave ? 'ok' : '')}${card(nf(c.crafts), `значков CS2 скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}${card(key ? nf(key, 2) + ' ₽' : '—', 'ключ TF2 на площадке — в нём выводим')}</div>
 ${schemesBlock()}
-${run('nuk', 'Запуск: NukGames', badge(`одновременно фармит ${nf(CFG.farmConcurrency)} акк.`, ''), `<p class="sub">Покупает набор на рублёвых аккаунтах с балансом от 21 ₽ и фармит карточки. Карточки остаются на аккаунтах. Сколько аккаунтов фармит одновременно — в <a href="/settings">настройках</a> («Фарм и тесты: аккаунтов одновременно»).</p>
-<div class="form"><form style="margin:0" class="form" onsubmit="return ask('Купить NukGames на '+this.count.value+' аккаунтах? Это ТРАТИТ ДЕНЬГИ: '+(this.count.value*21)+' ₽ с кошельков.',()=>post('/api/test',{item:'${nukItem}',count:+this.count.value,sell:'keep'}))">${field('Новых аккаунтов', '<input name="count" type="number" min="1" value="1">')}${jobBtn('Купить и фармить', 'dng', !sl.rubAcc, 'Нет рублёвых аккаунтов с балансом от 21 ₽')}</form>
+${run('nuk', 'Запуск: NukGames', badge(`одновременно фармит ${nf(CFG.farmConcurrency)} акк.`, ''), `<p class="sub">Покупает набор на аккаунтах, которым хватает баланса, в валюте их кошелька (${Object.entries(sl.nukFit).map(([c, v]) => `${c}: ${nf(v.n)} акк., набор ${nf(NUK_PRICES[c])} ${c} ≈ ${nf(v.rub, 1)} ₽`).join(' · ') || 'сейчас таких нет'}) и фармит карточки. Карточки остаются на аккаунтах. Сколько аккаунтов фармит одновременно — в <a href="/settings">настройках</a> («Фарм и тесты: аккаунтов одновременно»).</p>
+<div class="form"><form style="margin:0" class="form" onsubmit="return ask('Купить NukGames на '+this.count.value+' аккаунтах ('+this.cur.value+')? Это ТРАТИТ ДЕНЬГИ: примерно '+Math.round(this.count.value*(this.cur.selectedOptions[0].dataset.rub||25))+' ₽ с кошельков.',()=>post('/api/test',{item:'${nukItem}',count:+this.count.value,sell:'keep',cur:this.cur.value}))">${field('Новых аккаунтов', '<input name="count" type="number" min="1" value="1">')}${field('Валюта кошелька', `<select name="cur">${Object.entries(sl.nukFit).map(([c, v]) => `<option value="${c}" data-rub="${v.rub}">${c} — ${nf(v.n)} акк.</option>`).join('')}<option value="all" data-rub="25">все валюты</option></select>`)}${jobBtn('Купить и фармить', 'dng', !sl.nukAll, 'Нет аккаунтов с нужным балансом')}</form>
 <form style="margin:0" onsubmit="post('/api/test',{item:'${nukItem}',count:0,sell:'keep',resume:true});return false">${jobBtn('Дофармить уже купленные', 'pri', !sl.nukHave, 'Набор ещё нигде не куплен')}</form></div>`)}
 ${run('craft', 'Запуск: значок CS2', t.ready ? badge('готово аккаунтов: ' + nf(t.ready), 'ok') : badge('сначала проверь площадку', 'warn'), `<p class="sub">Покупает недостающие из 5 карточек CS2 заявками не дороже потолка и крафтит значок. ${Object.entries(t.byCur).map(([cur, v]) => `${cur}: ${nf(v.n)} акк., ${nf(v.crafts)} значков`).join(' · ') || 'Готовых аккаунтов пока нет.'} Работает только валюта кошелька из настроек (${esc(CFG.walletCurrency || 'RUB')}).</p>
 <form class="form" onsubmit="return ask('Запустить крафт? Это ТРАТИТ ДЕНЬГИ: до '+(this.count.value*this.maxRub.value)+' ₽ с кошельков.',()=>post('/api/craft',{appid:730,count:+this.count.value,maxRub:+this.maxRub.value,capRub:+this.capRub.value,grind:this.grind.checked}))">${field('Аккаунтов', '<input name="count" type="number" min="1" value="1">')}${field('Лимит на аккаунт, ₽', '<input name="maxRub" type="number" min="1" value="20">')}${field('Потолок за карточку, ₽', '<input name="capRub" type="number" min="1" step="0.5" value="6">')}<label class="field"><span>Фон и смайлик</span><span><input name="grind" type="checkbox" checked> сразу в самоцветы</span></label>${jobBtn('Скрафтить', 'dng', !t.ready, 'Нет аккаунтов с открытой площадкой')}</form>
@@ -2946,6 +2956,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/update') out = await applyUpdate();
       else if (u.pathname === '/api/test') {
         let item = null; try { item = JSON.parse(Buffer.from(String(body.item || ''), 'base64').toString('utf8')); } catch { /* */ }
+        if (item && item.prices && body.cur && body.cur !== 'all') { const c = String(body.cur); item.prices = item.prices[c] ? { [c]: item.prices[c] } : {}; }      // покупка только на кошельках выбранной валюты
         const resumeList = body.resume && item ? [...new Set(tests.filter((x) => x.subid === item.subid).flatMap((x) => x.logins || []))] : null;      // «дофармить купленные»: все аккаунты прошлых запусков этого набора
         out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, resumeList || (Array.isArray(body.also) ? body.also.map(String) : []), Array.isArray(body.fast) ? body.fast.map(String) : []) : { error: 'Не понял, что тестировать' };
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
