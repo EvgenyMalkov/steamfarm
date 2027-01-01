@@ -10,6 +10,7 @@
  *   5. Карточек не осталось — выходим.
  */
 'use strict';
+const zlib = require('zlib');
 const https = require('https');
 const path = require('path');
 const SteamUser = require('steam-user');
@@ -32,16 +33,21 @@ function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = nul
     const req = https.request(url, {
       method: form ? 'POST' : 'GET',
       agent: agentFor(proxy),
-      headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9',
+      // Ответы просим сжатыми: страница значков — сотни килобайт, через медленный прокси несжатая не успевала за 30 с (отсюда «читаю значки: timeout»)
+      headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip, deflate',
         ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(body) } : {}), ...headers },
     }, (res) => {
+      const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+      const out = enc === 'gzip' ? res.pipe(zlib.createGunzip()) : enc === 'deflate' ? res.pipe(zlib.createInflate()) : res;
       let data = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => { data += c; });
-      res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }));
+      out.setEncoding('utf8');
+      out.on('data', (c) => { data += c; });
+      out.on('error', reject); res.on('error', reject);
+      out.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }));
     });
     req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
+    const hard = setTimeout(() => req.destroy(new Error('timeout')), Math.max(timeout * 2, 60000));      // прокси может молча не соединиться — тогда обычный таймаут не сработает
+    req.on('close', () => clearTimeout(hard));
     req.on('socket', (sock) => { if (!sock.listenerCount('error')) sock.on('error', () => {}); });
     req.on('error', reject);
     if (body) req.write(body);

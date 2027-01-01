@@ -1705,6 +1705,7 @@ async function dropsProbe(login, appids) {
     let owned = new Map();
     try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); owned = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), x.playtime_forever || 0])); out.ownedTotal = owned.size; } catch (e) { out.ownedError = String(e.message || e); }
     try { const d = await farm.fetchDrops(s.steamid, s.cookie, acc.proxy); out.badgeGames = d.length; out.badgeDrops = d.filter((g) => appids.includes(g.appid)).map((g) => ({ appid: g.appid, remaining: g.remaining })); } catch (e) { out.badgesError = String(e.message || e); }
+    try { const it = await ops.getCommunityItems(s, acc); out.invTotal = it.length; out.inv = Object.fromEntries(appids.map((id) => [id, it.filter((i) => i.appid === id && i.cls === 2).length])); } catch (e) { out.invError = String(e.message || e); }
     for (const id of appids) {
       const g = { appid: id, owned: owned.has(id), playedMin: owned.get(id) ?? null };
       try {
