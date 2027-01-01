@@ -513,6 +513,23 @@ async function ownTradeUrl(s, acc) {
   if (!t || !t.trade_offer_access_token) return null;
   return parseTradeUrl(`partner=${(BigInt(s.steamid) - 76561197960265728n).toString()}&token=${t.trade_offer_access_token}`);
 }
+/** настройки приватности аккаунта: {PrivacyProfile, PrivacyInventory, ...}; 1 — скрыто, 2 — друзьям, 3 — всем. null — не прочиталось */
+async function getPrivacy(s, acc) {
+  const r = await profileRequest(s, acc, 'edit/settings', {});
+  const m = /PrivacySettings(?:&quot;|")\s*:\s*(\{[^}]*\})/.exec(r.body || '');
+  if (!m) return null;
+  return tryJson(m[1].replace(/&quot;/g, '"'));
+}
+/** открыть инвентарь (и профиль) аккаунта всем — без этого боты не видят карточки; подарки остаются скрытыми */
+async function openInventory(s, acc) {
+  const cur = (await getPrivacy(s, acc)) || {};
+  const Privacy = { PrivacyProfile: 3, PrivacyInventory: 3, PrivacyInventoryGifts: 1, PrivacyOwnedGames: cur.PrivacyOwnedGames || 1, PrivacyPlaytime: cur.PrivacyPlaytime || 1, PrivacyFriendsList: cur.PrivacyFriendsList || 1 };
+  const r = await httpRequest(`https://steamcommunity.com/profiles/${s.steamid}/ajaxsetprivacy/`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/edit/settings`, Origin: 'https://steamcommunity.com' },
+    form: { sessionid: cookieVal(s.cookie, 'sessionid'), Privacy: JSON.stringify(Privacy), eCommentPermission: 0 }, timeout: 20000 });
+  const j = tryJson(r.body);
+  if (!j || j.success !== 1) throw new Error('приватность не изменена: HTTP ' + r.status);
+  return j.Privacy && j.Privacy.PrivacySettings ? j.Privacy.PrivacySettings : Privacy;
+}
 /** один раз на аккаунт подтвердить предупреждение Steam о защите обменов — без этого новые обмены не отправляются и не принимаются */
 async function ackTrade(s, acc) {
   if (acc.tradeAck) return;
@@ -577,4 +594,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ackTrade, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ackTrade, getPrivacy, openInventory, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };

@@ -2295,7 +2295,7 @@ ${sales.map((x) => `<tr><td>${when(x.at)}</td><td>${esc(LVLUP_BOTS[x.bot] || x.b
 const NUK_SIZES = Object.fromEntries(Object.entries(NUK).map(([id, g]) => [id, g.cards.length]));
 const hubOpts = () => ({ dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
 /** ссылка на обмен хаба (узнаём один раз и запоминаем) и сколько на нём полных наборов */
-async function hubInfo(login) {
+async function hubInfo(login, opts = {}) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
   const s = await farm.login(acc, hubOpts());
@@ -2304,7 +2304,8 @@ async function hubInfo(login) {
     acc.steamid = s.steamid;
     if (!acc.tradeUrl) { const t = await ops.ownTradeUrl(s, acc); if (t) { acc.tradeUrl = `https://steamcommunity.com/tradeoffer/new/?partner=${t.partner}&token=${t.token}`; save(); } }
     const cards = (await ops.getCards(s, acc)).filter((c) => !c.foil), sets = ops.countSets(cards.filter((c) => c.tradable), NUK_SIZES);
-    const out = { login, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
+    const pv = opts && opts.open ? await ops.openInventory(s, acc).catch((e) => ({ error: e.message })) : await ops.getPrivacy(s, acc).catch(() => null);
+    const out = { login, privacy: pv, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
     if (acc.tradeUrl) { exitState.hub = login; exitState.info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover }; saveExit(); }
     return out;
   } finally { farm.closeSession(s); }
@@ -2323,11 +2324,11 @@ async function hubCollect(login, appids, logins, limit, subs = []) {
  * sell=true — отправить команду продажи, дождаться встречного обмена и принять его, ТОЛЬКО если в обмене:
  * от нас — одни карточки, полных наборов не больше keys × maxSetsPerKey; нам — не меньше keys ключей TF2; без задержки обмена.
  */
-async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys = 0, maxSetsPerKey = 0, gemsPerSet = 0, waitSec = 90 }) {
+async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys = 0, maxSetsPerKey = 0, gemsPerSet = 0, minGems = 0, maxCards = 0, waitSec = 90 }) {
   const acc = accounts.find((a) => a.login === hub);
   if (!acc) return { error: 'нет такого хаба' };
   if (!/^7656\d{13}$/.test(String(bot))) return { error: 'бот задаётся номером SteamID64' };
-  if (sell && !((keys > 0 && maxSetsPerKey > 0) || gemsPerSet > 0)) return { error: 'для продажи нужны keys и maxSetsPerKey либо gemsPerSet' };
+  if (sell && !((keys > 0 && maxSetsPerKey > 0) || gemsPerSet > 0 || (minGems > 0 && maxCards > 0))) return { error: 'для продажи нужны keys и maxSetsPerKey, либо gemsPerSet, либо minGems и maxCards' };
   if (job && !job.finishedAt && job.active.has(hub)) return { error: 'хаб сейчас занят заданием' };
   const rec = { at: Date.now(), hub, bot: String(bot), kind: sell ? 'sell' : 'check', keys: 0, sets: 0, cards: 0, offer: '', chat: [], error: '' };
   const s = await farm.login(acc, hubOpts());
@@ -2354,7 +2355,7 @@ async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys
       const sets = ops.countSets(offer.give.filter((x) => x.appid === 753).map((x) => ({ appid: Number(String(x.hash).split('-')[0]), hash: x.hash, amount: x.amount })), NUK_SIZES);
       rec.keys = keysIn; rec.sets = sets.sets; rec.cards = offer.give.length; rec.byGame = sets.byGame;
       const gemsIn = offer.receive.filter((x) => x.appid === 753 && x.hash === '753-Gems').reduce((n, x) => n + x.amount, 0); rec.gems = gemsIn;
-      const why = offer.escrow ? 'обмен с задержкой' : notCards.length ? `бот просит не только карточки (${notCards.length} лишних предметов)` : gemsPerSet > 0 ? (sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : !sets.sets ? 'в обмене нет полных наборов' : gemsIn < sets.sets * gemsPerSet ? `самоцветов ${gemsIn} за ${sets.sets} наборов — меньше ${gemsPerSet} за набор` : '') : keysIn < keys ? `ключей в обмене ${keysIn}, ждали ${keys}` : sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : sets.sets > Math.ceil(keysIn * maxSetsPerKey) ? `бот берёт ${sets.sets} наборов за ${keysIn} ключей — хуже ${maxSetsPerKey} за ключ` : '';
+      const why = offer.escrow ? 'обмен с задержкой' : notCards.length ? `бот просит не только карточки (${notCards.length} лишних предметов)` : minGems > 0 ? (offer.give.length > maxCards ? `бот просит ${offer.give.length} карточек, разрешено ${maxCards}` : gemsIn < minGems ? `самоцветов ${gemsIn}, ждали не меньше ${minGems}` : '') : gemsPerSet > 0 ? (sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : !sets.sets ? 'в обмене нет полных наборов' : gemsIn < sets.sets * gemsPerSet ? `самоцветов ${gemsIn} за ${sets.sets} наборов — меньше ${gemsPerSet} за набор` : '') : keysIn < keys ? `ключей в обмене ${keysIn}, ждали ${keys}` : sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : sets.sets > Math.ceil(keysIn * maxSetsPerKey) ? `бот берёт ${sets.sets} наборов за ${keysIn} ключей — хуже ${maxSetsPerKey} за ключ` : '';
       if (why) throw new Error('обмен не принят: ' + why);
       await ops.acceptOffer(s, acc, offer.id, offer.partner64);
       await farm.sleep(2500); const c = await ops.confirmAll(s, acc).catch(() => ({ done: 0 }));
@@ -3129,9 +3130,9 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
       else if (u.pathname === '/api/packs/plan') out = packsPlan();
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
-      else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''));
+      else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });
       else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0, (body.subs || []).map(Number));
-      else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, gemsPerSet: Number(body.gemsPerSet) || 0, waitSec: Number(body.waitSec) || 90 });
+      else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, gemsPerSet: Number(body.gemsPerSet) || 0, minGems: Number(body.minGems) || 0, maxCards: Number(body.maxCards) || 0, waitSec: Number(body.waitSec) || 90 });
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
