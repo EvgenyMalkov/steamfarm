@@ -1622,7 +1622,7 @@ async function measureSteamFx() {
 // ---------- крафт значка: купить недостающие карточки на площадке → скрафтить → фон и смайлик в самоцветы ----------
 const CRAFT_FILE = path.join(DATA, 'craft.json');
 let craftLog = readJson(CRAFT_FILE, []);        // [{at, login, appid, steps, spent, bought, crafted, drops, gems, error}]
-function startCraft({ appid = 730, count = 1, maxRub = 30, grind = true, login = '' } = {}) {
+function startCraft({ appid = 730, count = 1, maxRub = 30, grind = true, login = '', capRub = 0 } = {}) {
   const cur = CFG.walletCurrency || 'RUB', rate = fxRate(cur);
   const KNOWN = { 730: ['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'] };          // набор CS2 — 5 карточек (сверено с площадкой 31.12.2026)
   const names = KNOWN[appid] || (cardNames[appid] || []).filter((h) => h && !/\(Foil\)/i.test(h));
@@ -1633,7 +1633,7 @@ function startCraft({ appid = 730, count = 1, maxRub = 30, grind = true, login =
     && (login ? a.login === login : a.market && a.market.known && a.market.allowed && (!a.badge730 || a.badge730.level < 5)))
     .sort((x, y) => x.wallet.balance - y.wallet.balance).slice(0, Math.max(1, count));
   if (!list.length) return { error: `Нет подходящих аккаунтов: кошелёк ${cur} от ${r2(maxLocal)}, площадка открыта (проверена), значок ниже 5 уровня` };
-  const o = { appid, names, maxLocal, grind, cur };
+  const o = { appid, names, maxLocal, grind, cur, capLocal: capRub > 0 ? capRub / rate : 0 };
   const r = runJob({ type: `Крафт значка ${appid}`, list, conc: CFG.concurrency, perProxy: 1, retry: false, worker: (acc, me) => craftWorker(acc, me, o) });
   return r.error ? r : { ok: true, msg: `Крафт на ${list.length} акк., лимит ${maxRub} ₽ на аккаунт` };
 }
@@ -1656,6 +1656,7 @@ async function craftWorker(acc, me, o) {
     const have = new Set(items.filter((i) => i.cls === 2 && !i.foil && i.appid === o.appid).map((i) => i.hash)), need = o.names.filter((h) => !have.has(h));
     const caps = {}; let total = 0;
     for (const h of need) {            // потолок цены: середина настоящих продаж за 3 дня плюс треть
+      if (o.capLocal > 0) { caps[h] = Math.round(o.capLocal * 100); total += caps[h]; continue; }      // потолок цены задан вручную — историю не спрашиваем
       step('цена ' + h);
       const ph = await ops.priceHistory(s, acc, 753, h, 3);
       if (!ph || !(ph.median > 0)) throw new Error('цена не получена: ' + h);
@@ -2359,7 +2360,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/test') out = testProxies();
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
-      else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '' });
+      else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '', capRub: Number(body.capRub) || 0 });
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {
