@@ -1744,6 +1744,29 @@ async function transferProbe(fromLogin, toLogin) {
   log(`Проба передачи ${from.login} → ${to.login}: ${out.items.map((i) => `${i.name} (${i.kind}; передать ${i.tradable ? 'можно' : 'нельзя'}, продать ${i.marketable ? 'можно' : 'нельзя'})`).join('; ') || 'предметов нет'}; ${out.error ? 'ошибка: ' + out.error : 'получено ' + (out.received || '—')}`);
   return out;
 }
+/** проба самоцветов: перевести в самоцветы фон и смайлик, оставшиеся после последнего крафта (или на указанном аккаунте). Необратимо, но только для этих предметов. */
+async function grindProbe(login, appid = 730) {
+  const rec = [...craftLog].reverse().find((c) => c.crafted && (!login || c.login === login));
+  const acc = accounts.find((a) => a.login === (login || (rec && rec.login)));
+  if (!acc) return { error: 'нет аккаунта с крафтом' };
+  const out = { items: [], gems: 0 };
+  const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    let inv = null; for (let i = 0; i < 3 && !inv; i++) { try { inv = await ops.getCommunityItems(s, acc); } catch (e) { out.invError = String(e.message || e); await farm.sleep(4000); } }
+    if (!inv) return out;
+    for (const it of inv.filter((i) => i.appid === appid && (i.cls === 3 || i.cls === 4))) {
+      const r = { name: it.name };
+      for (let i = 0; i < 3; i++) { try { r.gems = await ops.grindIntoGems(s, acc, it); delete r.error; break; } catch (e) { r.error = String(e.message || e); if (!/HTTP 0|timeout|HTTP 5/i.test(r.error)) break; await farm.sleep(4000); } }
+      if (r.gems) { out.gems += r.gems; if (rec) rec.gems = (rec.gems || 0) + r.gems; }
+      out.items.push(r); await farm.sleep(1500);
+    }
+    await farm.sleep(3000);
+    try { out.gemsInInventory = (await ops.getCommunityItems(s, acc)).filter((i) => i.cls === 7).map((i) => ({ name: i.name, amount: i.amount, tradable: i.tradable, hold: i.hold })); } catch { /* */ }
+  } finally { farm.closeSession(s); writeJson(CRAFT_FILE, craftLog); }
+  log(`Проба самоцветов ${acc.login}: ${out.items.map((i) => `${i.name} — ${i.gems ? i.gems + ' самоцв.' : i.error}`).join('; ') || 'фонов и смайликов нет'}`);
+  return out;
+}
 /** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
 async function dropsProbe(login, appids) {
   const acc = accounts.find((a) => a.login === login);
@@ -2424,6 +2447,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
       else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '', capRub: Number(body.capRub) || 0 });
+      else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
