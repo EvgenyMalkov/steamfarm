@@ -1724,7 +1724,7 @@ async function transferProbe(fromLogin, toLogin) {
     const names = new Set([...(rec ? rec.drops || [] : []), ...(rec ? rec.got || [] : [])]);
     const inv = await again(() => ops.getCommunityItems(sf, from));
     const mine = inv.filter((i) => names.has(i.name) || (i.appid === 730 && (i.cls === 3 || i.cls === 4)) || i.cls === 7);
-    out.items = mine.map((i) => ({ name: i.name, kind: { 2: 'карточка', 3: 'фон', 4: 'смайлик', 7: 'самоцветы' }[i.cls] || 'тип ' + i.cls, tradable: i.tradable, marketable: i.marketable }));
+    out.items = mine.map((i) => ({ name: i.name, kind: { 2: 'карточка', 3: 'фон', 4: 'смайлик', 7: 'самоцветы' }[i.cls] || 'тип ' + i.cls, tradable: i.tradable, marketable: i.marketable, hold: i.hold }));
     const send = mine.filter((i) => i.tradable);
     if (!send.length) { step('передаваемых предметов нет'); return out; }
     step('вход получателя'); st = await open(to);

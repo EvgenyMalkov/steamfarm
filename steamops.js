@@ -382,7 +382,8 @@ async function getCommunityItems(s, acc) {
     const d = desc.get(`${a.classid}_${a.instanceid}`); if (!d) continue;
     const t = (d.tags || []).find((x) => x.category === 'item_class');
     out.push({ assetid: a.assetid, amount: Number(a.amount) || 1, appid: Number(d.market_fee_app) || Number(String(d.market_hash_name).split('-')[0]) || 0, hash: d.market_hash_name, name: d.name,
-      cls: t ? Number(String(t.internal_name).replace('item_class_', '')) : 0, foil: (d.tags || []).some((x) => x.category === 'cardborder' && x.internal_name === 'cardborder_1'), tradable: d.tradable == 1, marketable: d.marketable == 1 });
+      cls: t ? Number(String(t.internal_name).replace('item_class_', '')) : 0, foil: (d.tags || []).some((x) => x.category === 'cardborder' && x.internal_name === 'cardborder_1'), tradable: d.tradable == 1, marketable: d.marketable == 1,
+      hold: [d.cache_expiration || '', ...(d.owner_descriptions || []).map((x) => String(x.value || '').replace(/<[^>]+>/g, ' ')), ...(d.descriptions || []).map((x) => String(x.value || '').replace(/<[^>]+>/g, ' ')).filter((v) => /tradable|marketable|expire|after|until/i.test(v))].filter(Boolean).join(' | ').replace(/\s+/g, ' ').slice(0, 300) });
   }
   return out;
 }
