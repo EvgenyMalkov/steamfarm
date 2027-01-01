@@ -1668,8 +1668,12 @@ async function craftWorker(acc, me, o) {
     if (total > Math.round(balStart * 100)) throw new Error('на кошельке не хватает');
     for (const h of need) {
       step(`покупаю ${h}, не дороже ${caps[h] / 100}`);
-      const b = await ops.buyCommodity(s, acc, h, caps[h], curId, { onState: (t) => me.active.set(acc.login, t) });
-      if (!b.bought) throw new Error(`не куплена ${h}: ${b.note}`);
+      const b = await ops.buyCommodity(s, acc, h, caps[h], curId, { onState: (t) => me.active.set(acc.login, t), getBalance: bal });
+      if (!b.bought) {        // последняя проверка — сам инвентарь
+        await farm.sleep(4000);
+        const now = await again(() => ops.getCommunityItems(s, acc));
+        if (!now.some((i) => i.cls === 2 && !i.foil && i.hash === h)) throw new Error(`не куплена ${h}: ${b.note}`);
+      }
       rec.bought++; writeJson(CRAFT_FILE, craftLog);
       await farm.sleep(2000);
     }

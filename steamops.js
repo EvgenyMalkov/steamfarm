@@ -391,7 +391,7 @@ async function getCommunityItems(s, acc) {
  * Заявка выше текущего минимального лота исполняется сразу по цене лота. Не исполнилась за waitSec — снимаем.
  * Возвращает {bought, orderid, note}. Адреса — прежние, не из новой страницы площадки: её /market/actions сессиям программы отвечает 429.
  */
-async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, onState } = {}) {
+async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, onState, getBalance } = {}) {
   const sid = cookieVal(s.cookie, 'sessionid'), ref = `https://steamcommunity.com/market/listings/753/${encodeURIComponent(hash)}`;
   const place = (confirmation) => httpRequest('https://steamcommunity.com/market/createbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref),
     form: { sessionid: sid, currency: currencyId, appid: 753, market_hash_name: hash, price_total: maxPrice, tradefee_tax: 0, quantity: 1, billing_state: '', save_my_address: 0, ...(confirmation ? { confirmation } : {}) } });
@@ -406,17 +406,21 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   }
   if (!j) { dump('createbuyorder', `HTTP ${r.status}\n${r.body}`); throw new Error(`заявка на покупку: HTTP ${r.status}${r.status === 404 ? ' — адрес закрыт' : r.status === 429 ? ' — Steam режет запросы' : ''}`); }
   if (!j.buy_orderid) throw new Error('заявка на покупку: ' + String(j.message || JSON.stringify(j)).replace(/<[^>]+>/g, ' ').slice(0, 160));
-  const orderid = String(j.buy_orderid);
+  const orderid = String(j.buy_orderid), bal0 = getBalance ? getBalance() : null; let lastSt = '';
   for (let t = 0; t < waitSec; t += 5) {
     await sleep(5000);
     let st = null;
     try { st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), timeout: 20000 })).body); }
     catch { /* прокси моргнул — заявка уже стоит, просто спросим ещё раз */ }
+    if (st) lastSt = JSON.stringify(st).slice(0, 160);
+    // надёжнее всего — кошелёк: Steam сам присылает новый баланс, как только заявка исполнилась (проверено 01.01.2027: статус заявки «исполнена» не показал, а деньги списались)
+    if (getBalance && bal0 != null && getBalance() != null && getBalance() < bal0 - 0.0001) return { bought: true, orderid, paid: Math.round((bal0 - getBalance()) * 100) };
     if (st && st.success == 1 && (st.purchased == 1 || Number(st.quantity_remaining) === 0 || (st.purchases || []).length)) return { bought: true, orderid, paid: (st.purchases || []).reduce((n, x) => n + (Number(x.price_total) || 0), 0) || null };
   }
   let c = null;
   for (let i = 0; i < 3 && !(c && c.success == 1); i++) { try { c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid } })).body); } catch { await sleep(3000); } }
-  return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'СНЯТЬ НЕ УДАЛОСЬ, заявка висит') };
+  if (getBalance && bal0 != null && getBalance() != null && getBalance() < bal0 - 0.0001) return { bought: true, orderid, paid: Math.round((bal0 - getBalance()) * 100) };
+  return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'снять не удалось (заявка могла исполниться или висит)') + (lastSt ? '; статус: ' + lastSt : '') };
 }
 /** скрафтить значок игры на один уровень; возвращает {level, items: [названия выпавшего]} */
 async function craftBadge(s, acc, appid) {
