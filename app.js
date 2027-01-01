@@ -1654,6 +1654,7 @@ async function craftWorker(acc, me, o) {
     for (let i = 0; i < 20 && !s.user.wallet; i++) await farm.sleep(500);
     const bal = () => (s.user.wallet ? s.user.wallet.balance : null), balStart = bal();
     if (balStart == null) throw new Error('баланс кошелька не получен');
+    rec.balStart = balStart;
     noteBalance(acc, balStart);
     const curId = WCUR[o.cur][0], budget = Math.round(o.maxLocal * 100);
     const again = async (fn, n = 3) => { for (let i = 0; ; i++) { try { return await fn(); } catch (e) { if (i >= n - 1 || !/timeout|ECONN|socket|HTTP 5/i.test(String(e.message))) throw e; await farm.sleep(4000); } } };
@@ -1698,9 +1699,50 @@ async function craftWorker(acc, me, o) {
     return true;
   } catch (e) {
     rec.error = String(e.message || e);
-    const end = s.user.wallet ? s.user.wallet.balance : null; if (end != null && acc.wallet) { rec.spent = r2((acc.wallet.balance || 0) - end); acc.wallet.balance = end; }
+    const end = s.user.wallet ? s.user.wallet.balance : null; if (end != null && acc.wallet) { rec.spent = rec.balStart != null ? r2(rec.balStart - end) : null; acc.wallet.balance = end; }
     step('ошибка: ' + rec.error); throw e;
   } finally { farm.closeSession(s); writeJson(CRAFT_FILE, craftLog); save(); }
+}
+/**
+ * Проба передачи: отправить предметы, выпавшие при последнем крафте, с того аккаунта на другой свой аккаунт и принять обмен.
+ * Показывает, можно ли передавать и продавать их сразу после крафта.
+ */
+async function transferProbe(fromLogin, toLogin) {
+  const rec = [...craftLog].reverse().find((c) => c.crafted && (!fromLogin || c.login === fromLogin));
+  const from = accounts.find((a) => a.login === (fromLogin || (rec && rec.login)));
+  if (!from) return { error: 'нет аккаунта с крафтом' };
+  const busy = job && !job.finishedAt && job.active ? job.active : new Map();
+  const to = toLogin ? accounts.find((a) => a.login === toLogin)
+    : accounts.find((a) => a !== from && a.status === 'ok' && a.shared_secret && a.identity_secret && !a.limited && a.market && a.market.known && a.market.allowed && !busy.has(a.login) && !inRunningTest().has(a.login));
+  if (!to) return { error: 'нет свободного принимающего аккаунта' };
+  const out = { steps: [], items: [] }, step = (t) => { out.steps.push(t); };
+  const open = async (acc) => { const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec }); if (s.refreshToken) acc.refreshToken = s.refreshToken; acc.steamid = s.steamid; return s; };
+  const again = async (fn, n = 3) => { for (let i = 0; ; i++) { try { return await fn(); } catch (e) { if (i >= n - 1 || !/timeout|ECONN|socket|HTTP 5/i.test(String(e.message))) throw e; await farm.sleep(4000); } } };
+  let sf = null, st = null;
+  try {
+    step('вход отправителя'); sf = await open(from);
+    const names = new Set([...(rec ? rec.drops || [] : []), ...(rec ? rec.got || [] : [])]);
+    const inv = await again(() => ops.getCommunityItems(sf, from));
+    const mine = inv.filter((i) => names.has(i.name) || (i.appid === 730 && (i.cls === 3 || i.cls === 4)) || i.cls === 7);
+    out.items = mine.map((i) => ({ name: i.name, kind: { 2: 'карточка', 3: 'фон', 4: 'смайлик', 7: 'самоцветы' }[i.cls] || 'тип ' + i.cls, tradable: i.tradable, marketable: i.marketable }));
+    const send = mine.filter((i) => i.tradable);
+    if (!send.length) { step('передаваемых предметов нет'); return out; }
+    step('вход получателя'); st = await open(to);
+    const url = await again(() => ops.ownTradeUrl(st, to));
+    if (!url) throw new Error('ссылка на обмен получателя не прочиталась');
+    step(`отправляю обмен: ${send.length} предм.`);
+    const o = await ops.sendItems(sf, from, url, send);
+    out.offer = { needConf: o.needConf, confirmed: o.confirmed };
+    step('принимаю обмен'); await farm.sleep(4000);
+    await again(() => ops.acceptOffer(st, to, o.offer, sf.steamid));
+    await farm.sleep(5000);
+    const got = await again(() => ops.getCommunityItems(st, to));
+    out.received = send.filter((i) => got.some((g) => g.name === i.name)).length + ' из ' + send.length;
+    step('готово');
+  } catch (e) { out.error = String(e.message || e); step('ошибка: ' + out.error); }
+  finally { if (sf) farm.closeSession(sf); if (st) farm.closeSession(st); save(); }
+  log(`Проба передачи ${from.login} → ${to.login}: ${out.items.map((i) => `${i.name} (${i.kind}; передать ${i.tradable ? 'можно' : 'нельзя'}, продать ${i.marketable ? 'можно' : 'нельзя'})`).join('; ') || 'предметов нет'}; ${out.error ? 'ошибка: ' + out.error : 'получено ' + (out.received || '—')}`);
+  return out;
 }
 /** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
 async function dropsProbe(login, appids) {
@@ -2371,6 +2413,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
       else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '', capRub: Number(body.capRub) || 0 });
+      else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {

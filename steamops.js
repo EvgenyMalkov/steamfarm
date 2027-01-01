@@ -422,6 +422,25 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   if (getBalance && bal0 != null && getBalance() != null && getBalance() < bal0 - 0.0001) return { bought: true, orderid, paid: Math.round((bal0 - getBalance()) * 100) };
   return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'снять не удалось (заявка могла исполниться или висит)') + (lastSt ? '; статус: ' + lastSt : '') };
 }
+/** своя ссылка на обмен аккаунта: {partner, partner64, token} или null */
+async function ownTradeUrl(s, acc) {
+  const r = await profileRequest(s, acc, 'tradeoffers/privacy', {});
+  const m = /tradeoffer\/new\/\?partner=(\d+)&(?:amp;)?token=([\w-]+)/.exec(r.body || '');
+  return m ? parseTradeUrl(`partner=${m[1]}&token=${m[2]}`) : null;
+}
+/** отправить получателю to конкретные предметы инвентаря Steam [{assetid, amount}] одним обменом; возвращает {offer, confirmed} */
+async function sendItems(s, acc, to, items) {
+  const referer = `https://steamcommunity.com/tradeoffer/new/?partner=${to.partner}&token=${to.token}`;
+  const r = await httpRequest('https://steamcommunity.com/tradeoffer/new/send', { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: referer, Origin: 'https://steamcommunity.com' },
+    form: { sessionid: cookieVal(s.cookie, 'sessionid'), serverid: 1, partner: to.partner64, tradeoffermessage: '', captcha: '',
+      json_tradeoffer: JSON.stringify({ newversion: true, version: 2, me: { assets: items.map((c) => ({ appid: 753, contextid: '6', amount: c.amount || 1, assetid: c.assetid })), currency: [], ready: false }, them: { assets: [], currency: [], ready: false } }),
+      trade_offer_create_params: JSON.stringify({ trade_offer_access_token: to.token }) } });
+  const j = tryJson(r.body);
+  if (!j || !j.tradeofferid) { dump('tradeoffer_send', `HTTP ${r.status}\n${r.body}`); throw new Error('обмен не отправлен: ' + (j && j.strError ? String(j.strError).replace(/<[^>]+>/g, ' ').slice(0, 200) : 'HTTP ' + r.status)); }
+  let confirmed = 0;
+  if (j.needs_mobile_confirmation) { await sleep(2500); confirmed = (await confirmAll(s, acc)).done; }
+  return { offer: String(j.tradeofferid), needConf: !!j.needs_mobile_confirmation, confirmed };
+}
 /** скрафтить значок игры на один уровень; возвращает {level, items: [названия выпавшего]} */
 async function craftBadge(s, acc, appid) {
   const r = await profileRequest(s, acc, 'ajaxcraftbadge/', { headers: AJAX_HEAD(s, `https://steamcommunity.com/profiles/${s.steamid}/gamecards/${appid}/`),
@@ -434,8 +453,9 @@ async function craftBadge(s, acc, appid) {
 /** перевести предмет в самоцветы; возвращает число самоцветов */
 async function grindIntoGems(s, acc, item) {
   const sid = cookieVal(s.cookie, 'sessionid'), head = AJAX_HEAD(s, `https://steamcommunity.com/profiles/${s.steamid}/inventory/`);
-  const g = tryJson((await profileRequest(s, acc, `ajaxgetgoovalue/?sessionid=${encodeURIComponent(sid)}&appid=${item.appid}&assetid=${item.assetid}&contextid=6`, { headers: head })).body);
-  if (!g || g.success != 1 || !(Number(g.goo_value) > 0)) throw new Error('самоцветы: цена предмета не получена');
+  const gr = await profileRequest(s, acc, `ajaxgetgoovalue/?sessionid=${encodeURIComponent(sid)}&appid=${item.appid}&assetid=${item.assetid}&contextid=6`, { headers: head }).catch((e) => ({ status: 0, body: String(e.message || e) }));
+  const g = tryJson(gr.body);
+  if (!g || g.success != 1 || !(Number(g.goo_value) > 0)) throw new Error(`самоцветы: цена предмета не получена (HTTP ${gr.status}: ${String(gr.body || '').replace(/\s+/g, ' ').slice(0, 120)})`);
   const r = await profileRequest(s, acc, 'ajaxgrindintogoo/', { headers: head, form: { sessionid: sid, appid: item.appid, assetid: item.assetid, contextid: 6, goo_value_expected: g.goo_value } });
   const j = tryJson(r.body);
   if (!j || j.success != 1) throw new Error('самоцветы: ' + (j ? String(j.message || JSON.stringify(j)).slice(0, 120) : 'HTTP ' + r.status));
@@ -464,4 +484,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
