@@ -466,7 +466,9 @@ async function grindIntoGems(s, acc, item) {
   const sid = cookieVal(s.cookie, 'sessionid'), head = AJAX_HEAD(s, `https://steamcommunity.com/profiles/${s.steamid}/inventory/`);
   const gr = await profileRequest(s, acc, `ajaxgetgoovalue/?sessionid=${encodeURIComponent(sid)}&appid=${item.appid}&assetid=${item.assetid}&contextid=6`, { headers: head }).catch((e) => ({ status: 0, body: String(e.message || e) }));
   const g = tryJson(gr.body);
-  if (!g || g.success != 1 || !(Number(g.goo_value) > 0)) throw new Error(`самоцветы: цена предмета не получена (HTTP ${gr.status}: ${String(gr.body || '').replace(/\s+/g, ' ').slice(0, 120)})`);
+  // Steam отвечает без поля success: {strTitle, strHTML: «… is worth 100 Gems …», goo_value}
+  if (g && !(Number(g.goo_value) > 0)) { const m = /worth\s+([\d,]+)\s+Gems?/i.exec(String(g.strHTML || '')); if (m) g.goo_value = Number(m[1].replace(/,/g, '')); }
+  if (!g || !(Number(g.goo_value) > 0)) throw new Error(`самоцветы: цена предмета не получена (HTTP ${gr.status}: ${String(gr.body || '').replace(/\s+/g, ' ').slice(0, 120)})`);
   const r = await profileRequest(s, acc, 'ajaxgrindintogoo/', { headers: head, form: { sessionid: sid, appid: item.appid, assetid: item.assetid, contextid: 6, goo_value_expected: g.goo_value } });
   const j = tryJson(r.body);
   if (!j || j.success != 1) throw new Error('самоцветы: ' + (j ? String(j.message || JSON.stringify(j)).slice(0, 120) : 'HTTP ' + r.status));
