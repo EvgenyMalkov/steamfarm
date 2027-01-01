@@ -1,3 +1,3 @@
 {
-  "files": ["app.js", "farm.js", "steamops.js", "model.js", "watch.js", "ui/style.css", "ui/client.js", "package.json", "README.txt", "README-WINDOWS.txt", "install-background.bat", "remove-background.bat"]
+  "files": ["app.js", "farm.js", "steamops.js", "model.js", "watch.js", "ui/style.css", "ui/client.js", "package.json", "test.js", "README.txt", "README-WINDOWS.txt", "install-background.bat", "remove-background.bat"]
 }

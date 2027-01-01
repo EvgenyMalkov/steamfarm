@@ -1371,7 +1371,7 @@ ${clRows ? `<div class="wrap" style="margin-top:12px"><table><thead><tr><th>За
 ${watchBlock()}
 ${run('accounts', 'Аккаунты и площадка', unknown ? badge('площадка не проверена у ' + nf(unknown), 'warn') : badge('площадка проверена', 'ok'), `<div class="wrap"><table><thead><tr><th>Баланс</th><th class="num">Аккаунтов</th><th class="num">Сумма</th><th>Площадка</th></tr></thead><tbody>${tierRows}</tbody></table></div>
 <form class="form" style="margin-top:12px" onsubmit="post('/api/marketcheck',{minRub:+this.minRub.value,limit:+this.limit.value,conc:+this.conc.value});return false">${field('Проверить площадку: баланс от, ₽', `<input name="minRub" type="number" min="1" value="${CHEAP_RUB}">`)}${field('Сколько аккаунтов', '<input name="limit" type="number" min="0" value="0">')}${field('Одновременно', '<input name="conc" type="number" min="1" max="300" value="60">')}${jobBtn('Проверить', 'pri')}<span class="hint">0 — все, у кого площадка ещё не проверена</span></form>`)}
-<div class="panel"><div class="head"><h3 style="margin:0">Сбор и вывод</h3><a href="/collect">Страница сбора</a></div><p class="sub" style="margin:8px 0 0">Значки CS2: выпавшее можно собирать и продавать с 7–8 января, карточки распродажи живут до 4 февраля. Карточки NukGames продаются сразу. Выводим через ключи TF2${key ? ` (сейчас ${nf(key, 2)} ₽ за ключ)` : ''}.</p></div>
+${exitBlock()}
 <div class="panel"><div class="head"><h3 style="margin:0">Сеть</h3><a href="/proxies">Прокси и трафик</a></div><p class="sub" style="margin:8px 0 0">Прокси ${nf(proxies.length)} · запросов с запуска ${nf(all)}, оборвалось ${all ? Math.round(nt.fail / all * 100) : 0}% · середина ответа ${ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—'} · трафик по проводу ${mb(farm.wireTotal())} МБ</p></div>`;
   return page('Деньги', '/', body, { live: true });
 }
@@ -2266,6 +2266,32 @@ function packsPlan() {
 // наборы сдаются ботам уровней за ключи TF2 (или самоцветы), остаток продаётся на площадке с одного кошелька.
 const BOTS_FILE = path.join(DATA, 'bot-sales.json');
 let botSales = readJson(BOTS_FILE, []);      // [{at, hub, bot, kind, keys, sets, cards, offer, chat, error}]
+const EXIT_FILE = path.join(DATA, 'exit.json');
+let exitState = readJson(EXIT_FILE, { hub: '', info: null, rates: {}, keyOut: 134, ticketIn: 64 });      // хаб, что на нём лежит, последние курсы ботов, цена ключа и билета у скупщика
+const saveExit = () => writeJson(EXIT_FILE, exitState);
+const LVLUP_BOTS = { '76561199377951147': 'lvlupbot mid', '76561198605167850': 'lvlupbot high', '76561198174138858': 'lvlupbot low' };
+let planCache = null, planAt = 0;
+const packsPlanCached = () => { if (!planCache || Date.now() - planAt > 10 * 60000) { planCache = packsPlan(); planAt = Date.now(); } return planCache; };
+/** блок главной страницы: хаб, курс ботов, что купить на один билет */
+function exitBlock() {
+  const e = exitState, rate = Object.entries(e.rates || {}).sort((a, b) => b[1].at - a[1].at)[0], r = rate ? rate[1] : null, key = radarPrice('Mann Co. Supply Crate Key', 440), ticket = radarPrice('Tour of Duty Ticket', 440) || null;
+  const setOut = r && r.setsPerKey ? e.keyOut / r.setsPerKey : null, when = (t) => new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const plan = packsPlanCached(), rows = plan.packs.filter((p) => p.sets > 0 && p.rub <= 80).map((p) => ({ ...p, have: Math.max(0, ...p.games.map((g) => g.have)), out: setOut ? r2(p.sets * setOut) : null }))
+    .sort((a, b) => b.sets / b.rub - a.sets / a.rub).slice(0, 8);
+  const sales = botSales.filter((x) => x.kind === 'sell').slice(-5).reverse();
+  return `<a id="exit"></a><div class="panel"><div class="head"><h3 style="margin:0">Выход: хаб и боты</h3><span>${e.hub ? badge('хаб выбран', 'ok') : badge('хаб не выбран', 'warn')}</span></div>
+<p class="sub" style="margin:8px 0 0">Карточки собираются обменами на хаб, полные наборы сдаются ботам за ключи TF2, ключи уходят скупщику. Кошелёк аккаунта при этом не нужен, поэтому валюта не важна.</p>
+<div class="cards">${card(e.info ? nf(e.info.sets) : '—', e.info ? `полных наборов на хабе · карточек ${nf(e.info.tradable)} · ${when(e.info.at)}` : 'хаб ещё не читали')}${card(r ? nf(r.setsPerKey, 1) : '—', r ? `наборов за ключ у бота · ${r.gemsPerSet ? nf(r.gemsPerSet) + ' самоцветов за набор · ' : ''}${when(r.at)}` : 'курс бота не спрашивали')}${card(nf(e.keyOut) + ' ₽', `ключ у скупщика${key ? ` · в Steam ${nf(key, 2)} ₽` : ''}`)}${card(setOut ? nf(setOut, 1) + ' ₽' : '—', 'один набор настоящими деньгами')}</div>
+<div class="form" style="margin-top:12px"><form style="margin:0" onsubmit="post('/api/hub/info',{login:'${esc(e.hub)}'});return false"><button ${e.hub ? '' : 'disabled'}>Перечитать хаб</button></form>
+<form style="margin:0" onsubmit="post('/api/bot/talk',{hub:'${esc(e.hub)}',bot:'76561199377951147',commands:['!prices']});return false"><button ${e.hub ? '' : 'disabled'}>Спросить курс у бота</button></form>
+<form style="margin:0" onsubmit="return ask('Собрать карточки купленных наборов на хаб? Обмены необратимы.',()=>post('/api/hub/collect',{login:'${esc(e.hub)}',appids:[],subs:[${[...new Set(tests.filter((x) => x.kind === 'sub').map((x) => x.subid))].join(',')}]}))">${jobBtn('Собрать на хаб', '', !e.hub, 'Хаб не выбран')}</form>
+<form style="margin:0" class="form" onsubmit="post('/api/exit/set',{keyOut:+this.k.value,ticketIn:+this.t.value});return false">${field('Ключ у скупщика, ₽', `<input name="k" type="number" step="1" value="${e.keyOut}" style="width:80px">`)}${field('Билет у скупщика, ₽', `<input name="t" type="number" step="1" value="${e.ticketIn}" style="width:80px">`)}<button>Сохранить</button></form></div>
+${rows.length ? `<h4 style="margin:16px 0 6px">Что купить на один билет${ticket ? ` (даёт около ${nf(ticket / 1.15, 0)} ₽ на кошелёк)` : ''}</h4><div class="wrap"><table><thead><tr><th>Набор</th><th class="num">Цена</th><th class="num">Игр</th><th class="num">Наборов с аккаунта</th><th class="num">Ботам, настоящими</th><th class="num">Уже есть на аккаунтах</th></tr></thead><tbody>
+${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a></td><td class="num">${nf(p.rub)} ₽</td><td class="num">${p.games.length}</td><td class="num">${nf(p.sets, 2)}</td><td class="num">${p.out != null ? nf(p.out, 1) + ' ₽' : '—'}</td><td class="num">${nf(p.have)}</td></tr>`).join('')}</tbody></table></div>
+<p class="mut" style="margin:6px 0 0">Число наборов — оценка: с игры падает половина набора. Аккаунтам, где игры уже есть, набор карточек не даст.</p>` : ''}
+${sales.length ? `<h4 style="margin:16px 0 6px">Продажи ботам</h4><div class="wrap"><table><thead><tr><th>Когда</th><th>Бот</th><th class="num">Наборов</th><th class="num">Ключей</th><th class="num">Самоцветов</th><th>Итог</th></tr></thead><tbody>
+${sales.map((x) => `<tr><td>${when(x.at)}</td><td>${esc(LVLUP_BOTS[x.bot] || x.bot)}</td><td class="num">${nf(x.sets)}</td><td class="num">${nf(x.keys)}</td><td class="num">${nf(x.gems || 0)}</td><td>${x.error ? `<span class="warn">${esc(x.error)}</span>` : x.accepted ? 'принято' : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`;
+}
 const NUK_SIZES = Object.fromEntries(Object.entries(NUK).map(([id, g]) => [id, g.cards.length]));
 const hubOpts = () => ({ dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
 /** ссылка на обмен хаба (узнаём один раз и запоминаем) и сколько на нём полных наборов */
@@ -2278,11 +2304,14 @@ async function hubInfo(login) {
     acc.steamid = s.steamid;
     if (!acc.tradeUrl) { const t = await ops.ownTradeUrl(s, acc); if (t) { acc.tradeUrl = `https://steamcommunity.com/tradeoffer/new/?partner=${t.partner}&token=${t.token}`; save(); } }
     const cards = (await ops.getCards(s, acc)).filter((c) => !c.foil), sets = ops.countSets(cards.filter((c) => c.tradable), NUK_SIZES);
-    return { login, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
+    const out = { login, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
+    if (acc.tradeUrl) { exitState.hub = login; exitState.info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover }; saveExit(); }
+    return out;
   } finally { farm.closeSession(s); }
 }
 /** собрать карточки игр appids с аккаунтов logins (или со всех) на хаб */
-async function hubCollect(login, appids, logins, limit) {
+async function hubCollect(login, appids, logins, limit, subs = []) {
+  if (subs.length) logins = [...new Set([...(logins || []), ...tests.filter((x) => subs.includes(x.subid)).flatMap((x) => x.logins || [])])].filter((l) => l !== login);      // аккаунты прошлых запусков этих наборов
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
   if (!acc.tradeUrl) { const i = await hubInfo(login); if (i.error) return i; }
@@ -2294,11 +2323,11 @@ async function hubCollect(login, appids, logins, limit) {
  * sell=true — отправить команду продажи, дождаться встречного обмена и принять его, ТОЛЬКО если в обмене:
  * от нас — одни карточки, полных наборов не больше keys × maxSetsPerKey; нам — не меньше keys ключей TF2; без задержки обмена.
  */
-async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys = 0, maxSetsPerKey = 0, waitSec = 90 }) {
+async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys = 0, maxSetsPerKey = 0, gemsPerSet = 0, waitSec = 90 }) {
   const acc = accounts.find((a) => a.login === hub);
   if (!acc) return { error: 'нет такого хаба' };
   if (!/^7656\d{13}$/.test(String(bot))) return { error: 'бот задаётся номером SteamID64' };
-  if (sell && !(keys > 0 && maxSetsPerKey > 0)) return { error: 'для продажи нужны keys и maxSetsPerKey' };
+  if (sell && !((keys > 0 && maxSetsPerKey > 0) || gemsPerSet > 0)) return { error: 'для продажи нужны keys и maxSetsPerKey либо gemsPerSet' };
   if (job && !job.finishedAt && job.active.has(hub)) return { error: 'хаб сейчас занят заданием' };
   const rec = { at: Date.now(), hub, bot: String(bot), kind: sell ? 'sell' : 'check', keys: 0, sets: 0, cards: 0, offer: '', chat: [], error: '' };
   const s = await farm.login(acc, hubOpts());
@@ -2324,7 +2353,8 @@ async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys
       const notCards = offer.give.filter((x) => !(x.appid === 753 && /Trading Card/i.test(x.type) && !/Foil/i.test(x.type)));
       const sets = ops.countSets(offer.give.filter((x) => x.appid === 753).map((x) => ({ appid: Number(String(x.hash).split('-')[0]), hash: x.hash, amount: x.amount })), NUK_SIZES);
       rec.keys = keysIn; rec.sets = sets.sets; rec.cards = offer.give.length; rec.byGame = sets.byGame;
-      const why = offer.escrow ? 'обмен с задержкой' : notCards.length ? `бот просит не только карточки (${notCards.length} лишних предметов)` : keysIn < keys ? `ключей в обмене ${keysIn}, ждали ${keys}` : sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : sets.sets > Math.ceil(keysIn * maxSetsPerKey) ? `бот берёт ${sets.sets} наборов за ${keysIn} ключей — хуже ${maxSetsPerKey} за ключ` : '';
+      const gemsIn = offer.receive.filter((x) => x.appid === 753 && x.hash === '753-Gems').reduce((n, x) => n + x.amount, 0); rec.gems = gemsIn;
+      const why = offer.escrow ? 'обмен с задержкой' : notCards.length ? `бот просит не только карточки (${notCards.length} лишних предметов)` : gemsPerSet > 0 ? (sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : !sets.sets ? 'в обмене нет полных наборов' : gemsIn < sets.sets * gemsPerSet ? `самоцветов ${gemsIn} за ${sets.sets} наборов — меньше ${gemsPerSet} за набор` : '') : keysIn < keys ? `ключей в обмене ${keysIn}, ждали ${keys}` : sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : sets.sets > Math.ceil(keysIn * maxSetsPerKey) ? `бот берёт ${sets.sets} наборов за ${keysIn} ключей — хуже ${maxSetsPerKey} за ключ` : '';
       if (why) throw new Error('обмен не принят: ' + why);
       await ops.acceptOffer(s, acc, offer.id, offer.partner64);
       await farm.sleep(2500); const c = await ops.confirmAll(s, acc).catch(() => ({ done: 0 }));
@@ -2334,7 +2364,9 @@ async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys
     u.chat.removeListener('friendMessage', onMsg);
   } catch (e) { rec.error = String(e.message || e).slice(0, 200); }
   finally { farm.closeSession(s); botSales.push(rec); if (botSales.length > 2000) botSales.splice(0, botSales.length - 2000); writeJson(BOTS_FILE, botSales); }
-  log(`Бот ${bot} (${rec.kind}) с хаба ${hub}: ${rec.error || (sell ? `отдано наборов ${rec.sets}, получено ключей ${rec.keys}` : 'ответов ' + rec.chat.filter((x) => x.startsWith('бот')).length)}`);
+  { const txt = rec.chat.filter((x) => x.startsWith('бот')).join('\n'), part = txt.split(/You can sell/i)[1] || '', k = /([\d.]+)\s*sets? for 1 TF2 Key/i.exec(part), g = /1 set for (\d+)\s*GEMS/i.exec(part);
+    if (k) { exitState.rates[String(bot)] = { at: Date.now(), setsPerKey: Number(k[1]), gemsPerSet: g ? Number(g[1]) : 0 }; saveExit(); } }
+  log(`Бот ${bot} (${rec.kind}) с хаба ${hub}: ${rec.error || (sell ? `отдано наборов ${rec.sets}, получено ключей ${rec.keys}, самоцветов ${rec.gems || 0}` : 'ответов ' + rec.chat.filter((x) => x.startsWith('бот')).length)}`);
   return rec;
 }
 /** проба сети: какие адреса Steam отдают отметку о доступе к площадке и сколько байт по проводу стоит каждый запрос. Ничего не меняет. */
@@ -3096,9 +3128,10 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
       else if (u.pathname === '/api/packs/plan') out = packsPlan();
+      else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''));
-      else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0);
-      else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, waitSec: Number(body.waitSec) || 90 });
+      else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0, (body.subs || []).map(Number));
+      else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, gemsPerSet: Number(body.gemsPerSet) || 0, waitSec: Number(body.waitSec) || 90 });
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
