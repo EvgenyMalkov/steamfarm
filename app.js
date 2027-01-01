@@ -606,7 +606,7 @@ function startFarm(mode, limit, login, appids, minRub = 0) {
   if (limit > 0) list = list.slice(0, limit);
   const scanOnly = mode !== 'farm';
   return runJob({ type: scanOnly ? 'Подсчёт невыбитых карточек' : 'Фарм карточек', list, conc: CFG.farmConcurrency, perProxy: scanOnly ? 1 : CFG.farmPerProxy, worker: async (acc, me) => {
-    const opts = { scanOnly, ...(login && appids && appids.length ? { onlyApps: appids, prime: true } : {}), checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec,
+    const opts = { scanOnly, ...(login && appids && appids.length ? { onlyApps: appids, prime: true } : {}), checkEveryMin: Math.max(20, CFG.farmCheckEveryMin), maxHoursPerGame: CFG.maxHoursPerGame, dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec,
       onState: (t) => me.active.set(acc.login, t), shouldStop: () => me.stop };
     try {
       let r;
@@ -722,7 +722,7 @@ async function testWorker(t, acc, me) {
   const wc = (acc.wallet && acc.wallet.currency) || t.cur || CFG.walletCurrency;   // валюта кошелька этого аккаунта: в ней покупка, продажа и все суммы результата
   const res = t.results[acc.login] = { step: 'вход', spent: 0, dropped: 0, listed: 0, expected: 0, error: '', cur: wc };
   const state = (x) => { res.step = x; me.active.set(acc.login, x); };
-  const opts = { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec, checkEveryMin: CFG.farmCheckEveryMin, maxHoursPerGame: CFG.maxHoursPerGame, onlyApps: t.appids, prime: t.kind === 'sub', onState: state, shouldStop: () => me.stop };
+  const opts = { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec, checkEveryMin: Math.max(20, CFG.farmCheckEveryMin), maxHoursPerGame: CFG.maxHoursPerGame, onlyApps: t.appids, prime: t.kind === 'sub', onState: state, shouldStop: () => me.stop };
   if (process.env.FARM_FAKE) return fakeTest(t, acc, res, state, me);
   let s = null;
   try {
@@ -1051,7 +1051,7 @@ function jobView() {
     eta: run && job.done > 5 ? Math.round((Date.now() - job.startedAt) / job.done * (job.total - job.done) / 60000) : null };
 }
 let VERSION = ''; try { VERSION = JSON.parse(fs.readFileSync(path.join(DIR, 'package.json'), 'utf8')).version; } catch { /* */ }
-const TABS = [['/', 'Обзор'], ['/accounts', 'Аккаунты'], ['/market', 'Рынок'], ['/tests', 'Тесты'], ['/farm', 'Фарм'], ['/collect', 'Сбор'], ['/sales', 'Продажи'], ['/money', 'Деньги'], ['/ops', 'Операции'], ['/settings', 'Настройки']];
+const TABS = [['/', 'Схема'], ['/accounts', 'Аккаунты'], ['/collect', 'Сбор'], ['/proxies', 'Прокси'], ['/ops', 'Журнал'], ['/settings', 'Настройки'], ['/more', 'Остальное']];
 function page(title, tab, body, { live = false } = {}) {
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} — steamfarm</title><style>${CSS}</style></head>
 <body${live ? ' data-live' : ''}><nav><b>steamfarm</b>${updAvailable() ? `<a href="/settings#update" style="color:var(--warn)">обновление ${esc(upd.latest)}</a>` : ''}${TABS.map(([h, t]) => `<a href="${h}"${h === tab ? ' class="on" aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
@@ -1062,6 +1062,62 @@ function page(title, tab, body, { live = false } = {}) {
 const emptyBox = (text, action = '') => `<div class="empty">${text}${action ? `<div>${action}</div>` : ''}</div>`;
 const linkBtn = (href, label) => `<a href="${href}"><button type="button">${label}</button></a>`;
 const limitField = (def, hint = 'аккаунтов, 0 — все') => field('Сколько', `<input name="limit" type="number" min="0" value="${def}">`) + `<span class="mut" style="padding-bottom:8px">${hint}</span>`;
+
+// ---------- главная: схема «кошельки → значки → сбор» ----------
+const SET_RUB = 17, CHEAP_RUB = 11;          // сколько стоит набор карточек CS2 и самый дешёвый набор (оценка по первым покупкам)
+function tiersData() {
+  const rub = (x) => (x.wallet && x.wallet.balance > 0 ? toRub(x.wallet.balance, x.wallet.currency) || 0 : 0), ok = accounts.filter((x) => x.status === 'ok' && rub(x) > 0);
+  const rows = [['от 85 ₽', '5 значков CS2', 85, Infinity], ['51–85 ₽', '3–4 значка', 51, 85], ['34–51 ₽', '2 значка', 34, 51], ['17–34 ₽', '1 значок', SET_RUB, 34], ['11–17 ₽', 'дешёвый набор или самоцветы', CHEAP_RUB, SET_RUB], ['5–11 ₽', 'самоцветы', 5, CHEAP_RUB], ['меньше 5 ₽', 'ничего', 0.0001, 5]].map(([name, what, lo, hi]) => {
+    const t = ok.filter((x) => rub(x) >= lo && rub(x) < hi), k = t.filter((x) => x.market && x.market.known);
+    return { name, what, lo, n: t.length, sum: t.reduce((n, x) => n + rub(x), 0), open: k.filter((x) => x.market.allowed).length, closed: k.filter((x) => !x.market.allowed).length, unknown: t.length - k.length };
+  });
+  const ready = ok.filter((x) => rub(x) >= SET_RUB && x.market && x.market.known && x.market.allowed && (!x.badge730 || x.badge730.level < 5));
+  const crafts = (arr) => arr.reduce((n, x) => n + Math.min(5 - ((x.badge730 && x.badge730.level) || 0), Math.floor(rub(x) / SET_RUB)), 0);
+  const byCur = {}; for (const x of ready) { const c = x.wallet.currency, b = byCur[c] || (byCur[c] = { n: 0, crafts: 0 }); b.n++; b.crafts += Math.min(5, Math.floor(rub(x) / SET_RUB)); }
+  return { rows, total: ok.reduce((n, x) => n + rub(x), 0), ready: ready.length, readyCrafts: crafts(ready), byCur, all: ok.filter((x) => rub(x) >= SET_RUB).length };
+}
+function craftTotals() {
+  const done = craftLog.filter((c) => c.crafted), accs = new Set(done.map((c) => c.login));
+  return { crafts: done.length, accounts: accs.size, spent: craftLog.reduce((n, c) => n + (Number(c.spent) || 0), 0), gems: craftLog.reduce((n, c) => n + (c.gems || 0), 0), failed: craftLog.filter((c) => c.error && !c.crafted).length };
+}
+function pageScheme() {
+  const t = tiersData(), c = craftTotals(), mb = (n) => (n / 1048576).toFixed(1), nt = farm.net, all = nt.ok + nt.fail, ms = nt.ms.slice().sort((a, b) => a - b);
+  const step = (n, title, state, body) => `<div class="panel"><div class="head"><h3 style="margin:0">${n}. ${title}</h3><span>${state}</span></div>${body}</div>`;
+  const tierRows = t.rows.map((r) => `<tr><td>${r.name}</td><td class="mut">${r.what}</td><td class="num">${nf(r.n)}</td><td class="num">${nf(r.sum)} ₽</td><td>${r.lo >= 5 ? `${badge('открыта ' + nf(r.open), r.open ? 'ok' : '')}${r.closed ? badge('закрыта ' + nf(r.closed), 'bad') : ''}${r.unknown ? badge('не проверено ' + nf(r.unknown), 'warn') : ''}` : '<span class="mut">—</span>'}</td></tr>`).join('');
+  const last = craftLog.slice(-8).reverse().map((r) => `<tr><td>${new Date(r.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</td><td><a href="/account?login=${encodeURIComponent(r.login)}">${esc(r.login)}</a></td><td>${r.crafted ? badge('скрафчен', 'ok') : badge(r.error ? 'ошибка' : 'идёт', r.error ? 'bad' : 'warn')}</td><td class="num">${r.spent != null ? nf(r.spent, 2) + ' ₽' : '—'}</td><td>${esc((r.got || r.drops || []).join(', ') || (r.error || '').slice(0, 90) || '—')}</td></tr>`).join('');
+  const unknown17 = t.rows.filter((r) => r.lo >= CHEAP_RUB).reduce((n, r) => n + r.unknown, 0);
+  const body = `<h1>Схема: кошельки → значки → сбор</h1>
+<p class="sub">На кошельках ${nf(t.total)} ₽. Пока идёт зимняя распродажа (до 4 января, 21:00 МСК), каждый скрафченный значок даёт карточку распродажи. Выпавшее нельзя передать 7 дней после покупки карточек — сбор с 7 января.</p>
+<div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(t.all), `аккаунтов с балансом от ${SET_RUB} ₽`)}${card(nf(t.ready), 'из них готовы: площадка открыта', t.ready ? 'ok' : '')}${card(nf(t.readyCrafts), 'значков можно скрафтить сейчас', t.readyCrafts ? 'ok' : '')}${card(nf(c.crafts), `значков скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}</div>
+<div class="panel"><h3>Деньги по ступеням</h3><div class="wrap"><table><thead><tr><th>Баланс</th><th>Что можно</th><th class="num">Аккаунтов</th><th class="num">Сумма</th><th>Площадка</th></tr></thead><tbody>${tierRows}</tbody></table></div></div>
+${step(1, 'Проверить площадку', unknown17 ? badge('не проверено ' + nf(unknown17), 'warn') : badge('проверено', 'ok'), `<p class="sub">Вход на аккаунт и один лёгкий запрос к Steam. Идёт медленно, по одному аккаунту на прокси, чтобы Steam не резал запросы.</p>
+<form class="form" onsubmit="post('/api/marketcheck',{minRub:+this.minRub.value,limit:+this.limit.value,conc:+this.conc.value});return false">${field('Баланс от, ₽', `<input name="minRub" type="number" min="1" value="${CHEAP_RUB}">`)}${field('Сколько аккаунтов', '<input name="limit" type="number" min="0" value="0">')}${field('Одновременно', '<input name="conc" type="number" min="1" max="300" value="60">')}${jobBtn('Проверить', 'pri')}<span class="hint">0 — все, у кого площадка ещё не проверена</span></form>`)}
+${step(2, 'Скрафтить значки CS2', t.ready ? badge('готово аккаунтов: ' + nf(t.ready), 'ok') : badge('сначала шаг 1', 'warn'), `<p class="sub">Покупает недостающие из 5 карточек CS2 заявками не дороже потолка, крафтит значок. ${Object.entries(t.byCur).map(([cur, v]) => `${cur}: ${nf(v.n)} акк., ${nf(v.crafts)} значков`).join(' · ') || 'Готовых аккаунтов пока нет.'} Работает только валюта кошелька из настроек (${esc(CFG.walletCurrency || 'RUB')}).</p>
+<form class="form" onsubmit="return ask('Запустить крафт? Это ТРАТИТ ДЕНЬГИ: до '+(this.count.value*this.maxRub.value)+' ₽ с кошельков.',()=>post('/api/craft',{appid:730,count:+this.count.value,maxRub:+this.maxRub.value,capRub:+this.capRub.value,grind:false}))">${field('Аккаунтов', '<input name="count" type="number" min="1" value="1">')}${field('Лимит на аккаунт, ₽', '<input name="maxRub" type="number" min="1" value="30">')}${field('Потолок за карточку, ₽', '<input name="capRub" type="number" min="1" step="0.5" value="6">')}${jobBtn('Скрафтить', 'dng', !t.ready, 'Нет аккаунтов с открытой площадкой')}</form>
+${last ? `<div class="wrap" style="margin-top:12px"><table><thead><tr><th>Когда</th><th>Аккаунт</th><th>Итог</th><th class="num">Потрачено</th><th>Выпало или ошибка</th></tr></thead><tbody>${last}</tbody></table></div>` : ''}`)}
+${step(3, 'Остатки — в самоцветы', badge('ещё не готово', 'warn'), '<p class="sub" style="margin:0">Фон или смайлик CS2 (около 6 ₽) переводится в 100 самоцветов. Подходит аккаунтам, которым не хватает на набор, и не привязано к распродаже. Перевод в самоцветы вживую пока не заработал.</p>')}
+${step(4, 'Собрать на принимающие аккаунты', badge('с 7 января', ''), `<p class="sub" style="margin:0">Карточки распродажи живут до 4 февраля. <a href="/collect">Страница сбора</a></p>`)}
+<div class="panel"><div class="head"><h3 style="margin:0">Сеть</h3><a href="/proxies">Прокси и трафик</a></div><p class="sub" style="margin:8px 0 0">Прокси ${nf(proxies.length)} · запросов с запуска ${nf(all)}, оборвалось ${all ? Math.round(nt.fail / all * 100) : 0}% · середина ответа ${ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—'} · трафик ${mb(farm.traffic.total)} МБ</p></div>`;
+  return page('Схема', '/', body, { live: true });
+}
+function pageProxies() {
+  const mb = (n) => (n / 1048576).toFixed(1), nt = farm.net, all = nt.ok + nt.fail, ms = nt.ms.slice().sort((a, b) => a - b), tr = farm.traffic;
+  const bad = [...nt.byProxy.values()].filter((p) => p.streak >= 4).length, flaky = [...nt.byProxy.values()].filter((p) => p.fail > 2 && p.fail > p.ok).length;
+  const h = Object.values(proxyHealth.by || {}), hOk = h.filter((x) => x.ok).length;
+  const per = accounts.length && proxies.length ? Math.round(accounts.length / proxies.length) : 0;
+  const rows = Object.entries(tr.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${nf(v.n)}</td><td class="num">${mb(v.bytes)} МБ</td><td class="num">${v.n ? nf(v.bytes / v.n / 1024, 1) : 0} КБ</td></tr>`).join('');
+  const body = `<h1>Прокси и трафик</h1>
+<div class="cards">${card(nf(proxies.length), `прокси · в среднем ${nf(per)} акк. на каждом`)}${card(all ? Math.round(nt.fail / all * 100) + '%' : '—', `запросов оборвалось · из ${nf(all)} с запуска`, all && nt.fail / all > 0.15 ? 'bad' : 'ok')}${card(ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—', `середина ответа · 90% до ${ms.length ? nf(ms[Math.floor(ms.length * 0.9)]) : '—'} мс`)}${card(nf(bad), 'прокси не отвечают подряд 4+ раза', bad ? 'bad' : 'ok')}${card(mb(tr.total) + ' МБ', 'трафик веб-запросов с запуска')}</div>
+<div class="panel"><h3>Проверка прокси</h3><p class="sub">${proxyHealth.at ? `Последняя проверка ${ago(proxyHealth.at)}: отвечают ${nf(hOk)} из ${nf(h.length)}.` : 'Ещё не запускалась.'}${proxyTest.running ? ` Идёт: ${nf(proxyTest.done)} из ${nf(proxyTest.total)}.` : ''} Каждый адрес получает маленький запрос к Steam, две попытки по 15 секунд.</p>
+<div class="form"><form style="margin:0" onsubmit="post('/api/proxies/test',{},{stay:true});return false"><button class="pri"${proxyTest.running ? ' disabled' : ''}>Проверить все</button></form>
+<form style="margin:0" onsubmit="return ask('Удалить из списка прокси, которые не ответили? Перед удалением каждый проверяется ещё раз, удалённые строки сохраняются в папке data. Их аккаунты пересядут на оставшиеся прокси.',()=>post('/api/proxies/prune',{},{stay:true}))"><button class="dng"${proxyTest.running || proxyPrune.running || !h.length ? ' disabled' : ''}>Удалить неотвечающие</button></form></div></div>
+<div class="panel"><h3>Куда уходит трафик</h3>${rows ? `<div class="wrap"><table><thead><tr><th>Запросы</th><th class="num">Штук</th><th class="num">Всего</th><th class="num">На один</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyBox('С запуска программы запросов через прокси ещё не было.')}<p class="hint" style="margin:10px 0 0">Считаются веб-запросы программы. Постоянное соединение аккаунтов со Steam во время фарма сюда не входит. Повторов после обрыва: ${nf(nt.retried)}; таймаутов: ${nf(nt.timeouts)}; нестабильных прокси (ошибок больше, чем ответов): ${nf(flaky)}.</p></div>`;
+  return page('Прокси и трафик', '/proxies', body, { live: true });
+}
+function pageArchive() {
+  const items = [['/market', 'Рынок', 'наборы и игры магазина, расчёт выгоды по карточкам'], ['/tests', 'Тесты', 'купить набор — выбить — продать; отчёты по тестам NukGames'], ['/farm', 'Фарм', 'подсчёт и выбивание карточек'], ['/sales', 'Продажи', 'что выставлено и продано на площадке'], ['/money', 'Деньги', 'движение по кошелькам'], ['/home-old', 'Старый обзор', 'прежняя главная страница']];
+  return page('Остальное', '/more', `<h1>Остальное</h1><p class="sub">Страницы прежних схем. Они работают, но для значков не нужны.</p><div class="panel"><dl class="kv">${items.map(([h, t, d]) => `<dt><a href="${h}">${t}</a></dt><dd class="mut">${d}</dd>`).join('')}</dl></div>`);
+}
 
 function pageHome() {
   const s = summary(), sr = salesReport();
@@ -2486,7 +2542,10 @@ const server = http.createServer(async (req, res) => {
       return send(200, 'application/json', JSON.stringify(out));
     }
     if (u.pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
-    if (u.pathname === '/') return send(200, 'text/html; charset=utf-8', pageHome());
+    if (u.pathname === '/') return send(200, 'text/html; charset=utf-8', pageScheme());
+    if (u.pathname === '/home-old') return send(200, 'text/html; charset=utf-8', pageHome());
+    if (u.pathname === '/proxies') return send(200, 'text/html; charset=utf-8', pageProxies());
+    if (u.pathname === '/more') return send(200, 'text/html; charset=utf-8', pageArchive());
     if (u.pathname === '/tests') return send(200, 'text/html; charset=utf-8', pageTests());
     if (u.pathname === '/collect') return send(200, 'text/html; charset=utf-8', pageCollect());
     if (u.pathname === '/money') return send(200, 'text/html; charset=utf-8', pageMoney(u.searchParams));

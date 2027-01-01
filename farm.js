@@ -41,7 +41,29 @@ function trafficKind(url) {
   if (/mobileconf|tradeoffer/.test(u)) return 'обмены и подтверждения';
   return 'прочее';
 }
-function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {}, method = '' } = {}) {
+// живая статистика сети: сколько запросов прошло, сколько оборвалось, как быстро отвечают прокси
+const net = { since: Date.now(), ok: 0, fail: 0, timeouts: 0, retried: 0, ms: [], byProxy: new Map() };
+function noteNet(proxy, ok, ms, err) {
+  if (ok) { net.ok++; net.ms.push(ms); if (net.ms.length > 3000) net.ms.splice(0, 1000); } else { net.fail++; if (/timeout/i.test(err)) net.timeouts++; }
+  if (!proxy) return;
+  const p = net.byProxy.get(proxy) || { ok: 0, fail: 0, streak: 0 };
+  if (ok) { p.ok++; p.streak = 0; } else { p.fail++; p.streak++; }
+  net.byProxy.set(proxy, p);
+}
+/** Запрос с повтором: чтение (GET/HEAD) при обрыве или таймауте повторяется ещё раз — прокси моргают. Запросы с телом (покупка, обмен) не повторяются никогда. */
+async function httpRequest(url, opts = {}) {
+  const tries = opts.form ? 1 : Math.max(1, opts.tries || 2);
+  for (let i = 0; ; i++) {
+    const t0 = Date.now();
+    try { const r = await httpOnce(url, opts); noteNet(opts.proxy, true, Date.now() - t0); return r; }
+    catch (e) {
+      noteNet(opts.proxy, false, 0, String(e.message || e));
+      if (i >= tries - 1 || !/timeout|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|EAI_AGAIN|unexpected end/i.test(String(e.message || e))) throw e;
+      net.retried++; await sleep(1500);
+    }
+  }
+}
+function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {}, method = '' } = {}) {
   return new Promise((resolve, reject) => {
     const body = form ? new URLSearchParams(form).toString() : null;
     const req = https.request(url, {
@@ -273,4 +295,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { traffic, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { net, traffic, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
