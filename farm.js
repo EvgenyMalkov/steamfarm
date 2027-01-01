@@ -53,7 +53,8 @@ function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = nul
     }, (res) => {
       const enc = String(res.headers['content-encoding'] || '').toLowerCase();
       if (proxy) { const k = trafficKind(url), t = traffic.by[k] || (traffic.by[k] = { n: 0, bytes: 0 }); t.n++; const add = (n) => { t.bytes += n; traffic.total += n; }; add(600 + (body ? body.length : 0) + cookie.length); res.on('data', (c) => add(c.length)); }
-      const out = enc === 'gzip' ? res.pipe(zlib.createGunzip()) : enc === 'deflate' ? res.pipe(zlib.createInflate()) : res;
+      const noBody = method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;      // у таких ответов тела нет — распаковывать нечего
+      const out = noBody ? res : enc === 'gzip' ? res.pipe(zlib.createGunzip()) : enc === 'deflate' ? res.pipe(zlib.createInflate()) : res;
       let data = '';
       out.setEncoding('utf8');
       out.on('data', (c) => { data += c; });
