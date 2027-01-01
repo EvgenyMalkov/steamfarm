@@ -2021,6 +2021,17 @@ function buildReport() {
   { const f = accounts.filter((x) => x.wallet && (toRub(x.wallet.balance, x.wallet.currency) || 0) >= 21), k = f.filter((x) => x.market && x.market.known), b = f.filter((x) => x.badge730), lv = [0, 1, 2, 3, 4, 5].map((n) => b.filter((x) => Math.min(5, x.badge730.level) === n).length);
     const sum = (arr) => r2(arr.reduce((n, x) => n + (toRub(x.wallet.balance, x.wallet.currency) || 0), 0));
     ln(`аккаунты с балансом от 21 ₽ (${f.length}): площадка открыта у ${k.filter((x) => x.market.allowed).length} (${sum(k.filter((x) => x.market.allowed))} ₽), закрыта у ${k.filter((x) => !x.market.allowed).length} (${sum(k.filter((x) => !x.market.allowed))} ₽), ответ не разобран у ${f.filter((x) => x.market && !x.market.known).length}, не смотрели ${f.filter((x) => !x.market).length}; причины закрытия: ${Object.entries(k.filter((x) => !x.market.allowed).reduce((m, x) => { const r = String(x.market.reason ?? x.market.note ?? '?'); m[r] = (m[r] || 0) + 1; return m; }, {})).map(([r, n]) => `${r} — ${n}`).join(', ') || 'нет'}; значок CS2 по уровням 0–5: ${lv.join('/')} (смотрели ${b.length})`); }
+  { // ступени баланса: сколько значков CS2 (около 17 ₽ за набор карточек) или дешёвых наборов (около 11 ₽) можно оплатить с кошелька
+    const SET = 17, CHEAP = 11, rub = (x) => (x.wallet && x.wallet.balance > 0 ? toRub(x.wallet.balance, x.wallet.currency) || 0 : 0), ok = accounts.filter((x) => x.status === 'ok' && rub(x) > 0);
+    const tier = (lo, hi) => ok.filter((x) => rub(x) >= lo && rub(x) < hi), mk = (arr) => { const k = arr.filter((x) => x.market && x.market.known); return `площадка: открыта ${k.filter((x) => x.market.allowed).length}, закрыта ${k.filter((x) => !x.market.allowed).length}, неизвестно ${arr.length - k.length}`; };
+    const sumR = (arr) => Math.round(arr.reduce((n, x) => n + rub(x), 0)), byCur = (arr) => Object.entries(arr.reduce((m, x) => { m[x.wallet.currency] = (m[x.wallet.currency] || 0) + 1; return m; }, {})).sort((a, b) => b[1] - a[1]).map(([c, n]) => `${c} ${n}`).join(', ');
+    ln(`\n== СТУПЕНИ БАЛАНСА (в рублях по курсу Steam) ==`);
+    for (const [name, lo, hi] of [['от 85 ₽ (5 значков CS2)', 85, Infinity], ['51–85 ₽ (3–4 значка)', 51, 85], ['34–51 ₽ (2 значка)', 34, 51], ['17–34 ₽ (1 значок)', SET, 34], ['11–17 ₽ (только дешёвый набор)', CHEAP, SET], ['5–11 ₽', 5, CHEAP], ['меньше 5 ₽', 0.0001, 5]]) { const t = tier(lo, hi); ln(`  ${name}: ${t.length} акк., ${sumR(t)} ₽; ${byCur(t) || '—'}; ${mk(t)}`); }
+    const can = ok.filter((x) => rub(x) >= SET), crafts = can.reduce((n, x) => n + Math.min(5, Math.floor(rub(x) / SET)), 0), cheap = tier(CHEAP, SET);
+    ln(`  итого: значков CS2 можно оплатить ${crafts} (на ${crafts * SET} ₽) с ${can.length} акк.; дешёвых наборов — ещё ${cheap.length} (на ${cheap.length * CHEAP} ₽); останется мелочью около ${Math.round(sumR(ok) - crafts * SET - cheap.length * CHEAP)} ₽`);
+    const unk = accounts.filter((x) => x.market && !x.market.known).reduce((m, x) => { const k = String(x.market.note || '?').replace(/\d+/g, '#').slice(0, 40); m[k] = (m[k] || 0) + 1; return m; }, {});
+    ln(`  площадка, непонятные ответы по видам: ${Object.entries(unk).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k} — ${n}`).join('; ') || 'нет'}`);
+  }
   ln(`ещё можно выбить: ${s.dropsLeft} карточек на ${s.withDrops} акк., ${rub(s.dropsRub)}; просмотрено ${s.scanned} акк.`);
   const B = [0, 1, 3, 10, 21, 50, 200, Infinity], by = {};
   for (const a of accounts) {

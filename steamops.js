@@ -295,8 +295,14 @@ async function webLoginTransfer(refreshToken, acc) {
  * поэтому всё непонятное возвращается как «неизвестно» и не считается ошибкой аккаунта.
  */
 async function marketAccess(s, acc) {
-  const r = await httpRequest('https://steamcommunity.com/market/eligibilitycheck/?goto=%2Fmarket%2F', { cookie: s.cookie, proxy: acc.proxy });
-  const raw = (r.setCookie || []).map((c) => /^webTradeEligibility=([^;]+)/.exec(c)).filter(Boolean).map((m) => m[1])[0];
+  let r = null, raw = null, err = '';
+  for (let i = 0; i < 3 && !raw; i++) {          // прокси моргают: до трёх попыток
+    try { r = await httpRequest('https://steamcommunity.com/market/eligibilitycheck/?goto=%2Fmarket%2F', { cookie: s.cookie, proxy: acc.proxy, timeout: 20000 }); }
+    catch (e) { err = String(e.message || e).slice(0, 40); r = null; await sleep(3000); continue; }
+    raw = (r.setCookie || []).map((c) => /^webTradeEligibility=([^;]+)/.exec(c)).filter(Boolean).map((m) => m[1])[0];
+    if (!raw) await sleep(2500);
+  }
+  if (!r) return { known: false, note: err || 'нет ответа', at: Date.now() };
   let j = null; if (raw) { try { j = JSON.parse(decodeURIComponent(raw)); } catch { j = null; } }
   if (!j || typeof j.allowed === 'undefined') return { known: false, note: 'HTTP ' + r.status + (r.location ? ' → ' + String(r.location).replace(/\d{17}/, '…').slice(0, 50) : ''), at: Date.now() };
   return { known: true, allowed: !!Number(j.allowed), reason: Number(j.reason) || 0, allowedAt: Number(j.allowed_at_time) ? Number(j.allowed_at_time) * 1000 : 0, cooldownDays: Number(j.new_device_cooldown_days) || 0, at: Date.now() };
