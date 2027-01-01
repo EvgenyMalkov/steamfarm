@@ -1807,11 +1807,12 @@ async function marketProbe(cur) {
   const qp = encodeURIComponent(JSON.stringify([{ appid: 440, strQuery: KEY, filters: {}, price: { eCurrency: WCUR[cur][0] }, accessoryFilters: {}, start: 0 }]));
   const SEARCH = `https://steamcommunity.com/market/actions?q=Search&qp=${qp}`;
   const one = async (name, url, opts) => {
-    try { const r = await farm.httpRequest(url, { cookie: sc.s.cookie, proxy: sc.acc.proxy, ...opts }); out.tests.push({ name, status: r.status, len: r.body.length, head: r.body.slice(0, 140).replace(/\s+/g, ' '), logged: /g_steamID = "7656|"steamid":"7656|logout/i.test(r.body) }); }
+    try { const r = await farm.httpRequest(url, { cookie: sc.s.cookie, proxy: sc.acc.proxy, ...opts }); out.tests.push({ name, status: r.status, cookie: (r.setCookie || []).some((c) => /^webTradeEligibility=/.test(c)), to: String(r.location || '').replace(/\d{17}/, '…').slice(0, 60), len: r.body.length, head: r.body.slice(0, 140).replace(/\s+/g, ' '), logged: /g_steamID = "7656|"steamid":"7656|logout/i.test(r.body) }); }
     catch (e) { out.tests.push({ name, error: String(e.message || e) }); }
     await farm.sleep(1500);
   };
   try {
+    await one('проверка доступа к площадке', 'https://steamcommunity.com/market/eligibilitycheck/?goto=%2Fmarket%2F', {});
     await one('страница площадки', 'https://steamcommunity.com/market/', {});
     await one('поиск: с заголовком', SEARCH, { headers: { 'x-valve-request-type': 'queryAction', Referer: 'https://steamcommunity.com/market/' } });
     await one('поиск: без заголовка', SEARCH, {});
@@ -2052,7 +2053,7 @@ function buildReport() {
     for (const [name, lo, hi] of [['от 85 ₽ (5 значков CS2)', 85, Infinity], ['51–85 ₽ (3–4 значка)', 51, 85], ['34–51 ₽ (2 значка)', 34, 51], ['17–34 ₽ (1 значок)', SET, 34], ['11–17 ₽ (только дешёвый набор)', CHEAP, SET], ['5–11 ₽', 5, CHEAP], ['меньше 5 ₽', 0.0001, 5]]) { const t = tier(lo, hi); ln(`  ${name}: ${t.length} акк., ${sumR(t)} ₽; ${byCur(t) || '—'}; ${mk(t)}`); }
     const can = ok.filter((x) => rub(x) >= SET), crafts = can.reduce((n, x) => n + Math.min(5, Math.floor(rub(x) / SET)), 0), cheap = tier(CHEAP, SET);
     ln(`  итого: значков CS2 можно оплатить ${crafts} (на ${crafts * SET} ₽) с ${can.length} акк.; дешёвых наборов — ещё ${cheap.length} (на ${cheap.length * CHEAP} ₽); останется мелочью около ${Math.round(sumR(ok) - crafts * SET - cheap.length * CHEAP)} ₽`);
-    const unk = accounts.filter((x) => x.market && !x.market.known).reduce((m, x) => { const k = String(x.market.note || '?').replace(/\d+/g, '#').slice(0, 40); m[k] = (m[k] || 0) + 1; return m; }, {});
+    const unk = accounts.filter((x) => x.market && !x.market.known).reduce((m, x) => { const k = String(x.market.note || '?').replace(/\d{5,}/g, '#').slice(0, 40); m[k] = (m[k] || 0) + 1; return m; }, {});
     ln(`  площадка, непонятные ответы по видам: ${Object.entries(unk).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k} — ${n}`).join('; ') || 'нет'}`);
   }
   ln(`ещё можно выбить: ${s.dropsLeft} карточек на ${s.withDrops} акк., ${rub(s.dropsRub)}; просмотрено ${s.scanned} акк.`);
