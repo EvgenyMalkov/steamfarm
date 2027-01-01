@@ -229,7 +229,9 @@ function login(acc, opts, useToken = true) {
     user.on('webSession', (sessionID, cookies) => {
       if (settled) return; settled = true; clearTimeout(timer);
       user.removeAllListeners('error'); user.on('error', () => {});
-      resolve({ user, steamid: user.steamID.getSteamID64(), cookie: cookies.map((c) => c.split(';')[0]).join('; '), refreshToken: newToken });
+      const cookie = cookies.map((c) => c.split(';')[0]).join('; ');
+      acc.web = { cookie, steamid: user.steamID.getSteamID64(), at: Date.now() };      // ключ веб-сессии живёт около суток: с ним следующие веб-действия идут без нового входа (вход — 20–27 КБ трафика)
+      resolve({ user, steamid: user.steamID.getSteamID64(), cookie, refreshToken: newToken });
     });
     if (useToken && acc.refreshToken) user.logOn({ refreshToken: acc.refreshToken });
     else if (!acc.shared_secret) fail('нет maFile');
@@ -340,8 +342,15 @@ async function farmSession(s, acc, opts) {
 }
 
 function closeSession(s) {
+  if (!s || !s.user) return;      // сохранённая веб-сессия: соединения со Steam нет, закрывать нечего
   try { s.user.logOff(); } catch { /* */ }
   s.user.removeAllListeners(); s.user.on('error', () => {});
+}
+/** сохранённая веб-сессия аккаунта, если она моложе maxHours; иначе null. Годится только для веб-запросов: кошелька и игры в ней нет. */
+function savedWeb(acc, maxHours = 12) {
+  const w = acc && acc.web;
+  if (!w || !w.cookie || !w.steamid || Date.now() - (w.at || 0) > maxHours * 3600e3) return null;
+  return { user: null, steamid: w.steamid, cookie: w.cookie, refreshToken: '', saved: true };
 }
 
 /** Фарм одного аккаунта целиком: вход, фарм, выход. opts — как у farmSession плюс {dataDir, timeoutSec} */
@@ -353,4 +362,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { net, traffic, wire, wireTotal, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { net, traffic, wire, wireTotal, savedWeb, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };

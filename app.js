@@ -1927,12 +1927,10 @@ function startMarketCheck({ minRub = 11, limit = 0, conc = 60, recheck = false }
   if (limit > 0) { const step = Math.max(1, Math.floor(list.length / limit)); list = list.filter((_, i) => i % step === 0).slice(0, limit); }
   const mGate = { until: 0, hits: 0 };
   return runJob({ type: 'Проверка площадки', list, conc: Math.max(1, Math.min(300, conc)), perProxy: 1, retry: false, worker: async (acc, me) => {
-    me.active.set(acc.login, 'вход');
-    const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+    const fullLogin = async () => { me.active.set(acc.login, 'вход'); const x = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec }); if (x.refreshToken) acc.refreshToken = x.refreshToken; acc.steamid = x.steamid; if (x.user.wallet) noteBalance(acc, x.user.wallet.balance); return x; };
+    let s = farm.savedWeb(acc) || await fullLogin();      // свежая сохранённая веб-сессия — без входа: вход стоит 20–27 КБ трафика
+    if (s.saved) mGate.saved = (mGate.saved || 0) + 1;
     try {
-      if (s.refreshToken) acc.refreshToken = s.refreshToken;
-      acc.steamid = s.steamid;
-      if (s.user.wallet) noteBalance(acc, s.user.wallet.balance);
       while (Date.now() < mGate.until && !me.stop) { me.active.set(acc.login, 'Steam просит притормозить — жду'); await farm.sleep(3000); }
       if (me.stop) return true;
       // Порядок важен для трафика: сначала страница значка (открывает соединение), затем площадка по тому же соединению — новое соединение стоит около 8 КБ.
@@ -1940,6 +1938,9 @@ function startMarketCheck({ minRub = 11, limit = 0, conc = 60, recheck = false }
       if (!(acc.badge730 && Date.now() - acc.badge730.at < 7 * 24 * 3600e3)) { me.active.set(acc.login, 'значок CS2'); try { const lv = await ops.badgeLevel(s, acc, 730); if (lv != null) acc.badge730 = { level: lv, at: Date.now() }; } catch { /* */ } }
       me.active.set(acc.login, 'площадка');
       acc.market = await ops.marketAccess(s, acc);
+      if (s.saved && !acc.market.known && /^HTTP (200|30\d|401|403)/.test(acc.market.note || '')) {      // сохранённая сессия протухла — входим по-настоящему и спрашиваем ещё раз
+        delete acc.web; s = await fullLogin(); acc.market = await ops.marketAccess(s, acc);
+      }
       if (!acc.market.known && /HTTP 429/.test(acc.market.note || '')) {      // Steam ограничил частоту: все ждут, пауза растёт; если не отпускает — задание останавливается, а не жжёт трафик
         mGate.hits++; mGate.until = Date.now() + Math.min(600, 60 * mGate.hits) * 1000;
         if (mGate.hits >= 8) { me.stop = true; log('Проверка площадки: Steam восемь раз подряд ответил 429 — останавливаюсь, продолжить можно позже'); }
