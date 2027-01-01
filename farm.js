@@ -50,6 +50,11 @@ function agentFor(proxy) {
 // Соединения для чтения держим открытыми и используем повторно: каждое новое соединение через прокси — это ещё и обмен ключами (несколько килобайт трафика и секунда-две времени).
 // Запросы с телом (покупка, обмен) всегда идут по свежему соединению: оборванное старое нельзя отличить от отправленного запроса.
 const keepAgents = new Map();
+// «Тёплое» соединение: через этот прокси только что (до 6 секунд назад) пришёл ответ, значит открытое соединение живое.
+// По нему можно отправить и запрос с телом: новое соединение стоит около 8 КБ трафика (проба 01.01.2027), а покупка из пяти карточек открывала их пять подряд.
+// Повторов для запросов с телом по-прежнему нет.
+const warmAt = new Map();
+const isWarm = (proxy) => !!proxy && keepAgents.has(proxy) && Date.now() - (warmAt.get(proxy) || 0) < 6000;
 function keepAgentFor(proxy) {
   if (!proxy) return undefined;
   let a = keepAgents.get(proxy);
@@ -105,12 +110,13 @@ function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, 
     const body = form ? new URLSearchParams(form).toString() : null;
     const req = https.request(url, {
       method: method || (form ? 'POST' : 'GET'),
-      agent: form || headersOnly ? agentFor(proxy) : keepAgentFor(proxy),
+      agent: (form || headersOnly) && !isWarm(proxy) ? agentFor(proxy) : keepAgentFor(proxy),
       // Ответы просим сжатыми: страница значков — сотни килобайт, через медленный прокси несжатая не успевала за 30 с (отсюда «читаю значки: timeout»)
       headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip, deflate',
         ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(body) } : {}), ...headers },
     }, (res) => {
       const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+      if (proxy && !headersOnly) res.once('end', () => { if (warmAt.size > 6000) warmAt.clear(); warmAt.set(proxy, Date.now()); });
       // headersOnly: нужны только заголовки ответа (отметка в cookie) — соединение рвём сразу, тело страницы в сотни килобайт не качаем
       if (headersOnly) { resolve({ status: res.statusCode, body: '', location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }); req.destroy(); return; }
       const noBody = method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;      // у таких ответов тела нет — распаковывать нечего
@@ -134,7 +140,7 @@ function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, 
         if (counted) return; counted = true;
         const k = trafficKind(url), t = traffic.by[k] || (traffic.by[k] = { n: 0, bytes: 0 });
         let n = Math.max(0, (sock.bytesRead || 0) - r0) + Math.max(0, (sock.bytesWritten || 0) - w0);
-        if (fresh) { n += 5000; traffic.conns++; }      // новое соединение: запрос к прокси и обмен ключами со Steam идут до этого счётчика — около 5 КБ (оценка)
+        if (fresh) { n += 8000; traffic.conns++; }      // новое соединение: запрос к прокси и обмен ключами со Steam идут до этого счётчика — около 8 КБ (замер по проводу 01.01.2027)
         t.n++; t.bytes += n; traffic.total += n;
       };
       req.on('close', count);
