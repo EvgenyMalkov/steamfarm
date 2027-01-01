@@ -1215,11 +1215,11 @@ function pageProxies() {
   const per = accounts.length && proxies.length ? Math.round(accounts.length / proxies.length) : 0;
   const rows = Object.entries(tr.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${nf(v.n)}</td><td class="num">${mb(v.bytes)} МБ</td><td class="num">${v.n ? nf(v.bytes / v.n / 1024, 1) : 0} КБ</td></tr>`).join('');
   const body = `<h1>Прокси и трафик</h1>
-<div class="cards">${card(nf(proxies.length), `прокси · в среднем ${nf(per)} акк. на каждом`)}${card(all ? Math.round(nt.fail / all * 100) + '%' : '—', `запросов оборвалось · из ${nf(all)} с запуска`, all && nt.fail / all > 0.15 ? 'bad' : 'ok')}${card(ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—', `середина ответа · 90% до ${ms.length ? nf(ms[Math.floor(ms.length * 0.9)]) : '—'} мс`)}${card(nf(bad), 'прокси не отвечают подряд 4+ раза', bad ? 'bad' : 'ok')}${card(mb(tr.total) + ' МБ', 'трафик веб-запросов с запуска')}</div>
+<div class="cards">${card(nf(proxies.length), `прокси · в среднем ${nf(per)} акк. на каждом`)}${card(all ? Math.round(nt.fail / all * 100) + '%' : '—', `запросов оборвалось · из ${nf(all)} с запуска`, all && nt.fail / all > 0.15 ? 'bad' : 'ok')}${card(ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—', `середина ответа · 90% до ${ms.length ? nf(ms[Math.floor(ms.length * 0.9)]) : '—'} мс`)}${card(nf(bad), 'прокси не отвечают подряд 4+ раза', bad ? 'bad' : 'ok')}${card(mb(farm.wireTotal()) + ' МБ', `весь трафик по проводу с запуска · веб-запросы ${mb(tr.total)} МБ`)}</div>
 <div class="panel"><h3>Проверка прокси</h3><p class="sub">${proxyHealth.at ? `Последняя проверка ${ago(proxyHealth.at)}: отвечают ${nf(hOk)} из ${nf(h.length)}.` : 'Ещё не запускалась.'}${proxyTest.running ? ` Идёт: ${nf(proxyTest.done)} из ${nf(proxyTest.total)}.` : ''} Каждый адрес получает маленький запрос к Steam, две попытки по 15 секунд.</p>
 <div class="form"><form style="margin:0" onsubmit="post('/api/proxies/test',{},{stay:true});return false"><button class="pri"${proxyTest.running ? ' disabled' : ''}>Проверить все</button></form>
 <form style="margin:0" onsubmit="return ask('Удалить из списка прокси, которые не ответили? Перед удалением каждый проверяется ещё раз, удалённые строки сохраняются в папке data. Их аккаунты пересядут на оставшиеся прокси.',()=>post('/api/proxies/prune',{},{stay:true}))"><button class="dng"${proxyTest.running || proxyPrune.running || !h.length ? ' disabled' : ''}>Удалить неотвечающие</button></form></div></div>
-<div class="panel"><h3>Куда уходит трафик</h3>${rows ? `<div class="wrap"><table><thead><tr><th>Запросы</th><th class="num">Штук</th><th class="num">Всего</th><th class="num">На один</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyBox('С запуска программы запросов через прокси ещё не было.')}<p class="hint" style="margin:10px 0 0">Считается по самим соединениям: всё, что реально ушло и пришло, плюс около 5 КБ на каждое новое соединение (их было ${nf(tr.conns || 0)}). Вход аккаунта и его постоянная связь со Steam во время фарма сюда не входят. ${proxyHeal.at ? `После последнего задания перепроверено ${nf(proxyHeal.tested)} подозрительных прокси: не отвечают ${nf(proxyHeal.bad)}, пересажено аккаунтов ${nf(proxyHeal.moved)}${proxyHeal.note ? ' (' + esc(proxyHeal.note) + ')' : ''}.` : 'После каждого задания прокси, которые подряд не отвечали, перепроверяются сами, их аккаунты пересаживаются.'} Повторов после обрыва: ${nf(nt.retried)}; таймаутов: ${nf(nt.timeouts)}; нестабильных прокси (ошибок больше, чем ответов): ${nf(flaky)}.</p></div>`;
+<div class="panel"><h3>Куда уходит трафик</h3>${rows ? `<div class="wrap"><table><thead><tr><th>Запросы</th><th class="num">Штук</th><th class="num">Всего</th><th class="num">На один</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyBox('С запуска программы запросов через прокси ещё не было.')}<p class="hint" style="margin:10px 0 0"><b>По проводу всего ${mb(farm.wireTotal())} МБ</b> за ${nf(farm.wire.conns)} соединений с прокси — это точный счёт всего, что прошло через прокси, вместе со входом аккаунтов и их связью со Steam. Таблица выше — только веб-запросы: всё, что реально ушло и пришло, плюс около 5 КБ на каждое новое соединение (их было ${nf(tr.conns || 0)}). Вход аккаунта и его постоянная связь со Steam во время фарма сюда не входят. ${proxyHeal.at ? `После последнего задания перепроверено ${nf(proxyHeal.tested)} подозрительных прокси: не отвечают ${nf(proxyHeal.bad)}, пересажено аккаунтов ${nf(proxyHeal.moved)}${proxyHeal.note ? ' (' + esc(proxyHeal.note) + ')' : ''}.` : 'После каждого задания прокси, которые подряд не отвечали, перепроверяются сами, их аккаунты пересаживаются.'} Повторов после обрыва: ${nf(nt.retried)}; таймаутов: ${nf(nt.timeouts)}; нестабильных прокси (ошибок больше, чем ответов): ${nf(flaky)}.</p></div>`;
   return page('Прокси и трафик', '/proxies', body, { live: true });
 }
 function pageArchive() {
@@ -2020,6 +2020,38 @@ async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes =
   log('Проба бесплатного: ' + JSON.stringify(out).slice(0, 700));
   return out;
 }
+/** проба сети: какие адреса Steam отдают отметку о доступе к площадке и сколько байт по проводу стоит каждый запрос. Ничего не меняет. */
+async function cookieProbe(login) {
+  const acc = login ? accounts.find((a) => a.login === login) : accounts.find((a) => a.status === 'ok' && a.shared_secret && !isBadProxy(a.proxyBase || a.proxy) && a.market && a.market.known);
+  if (!acc) return { error: 'нет подходящего аккаунта' };
+  if (job && !job.finishedAt) return { error: 'идёт задание' };
+  const w0 = farm.wireTotal();
+  const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  const out = { loginBytes: 0, byToken: !!acc.refreshToken, tests: [] };
+  try {
+    await farm.sleep(4000); out.loginBytes = farm.wireTotal() - w0;
+    const base = `https://steamcommunity.com/profiles/${s.steamid}`;
+    const list = [['площадка, только заголовки', 'https://steamcommunity.com/market/', { headersOnly: true }], ['мои лоты (JSON)', 'https://steamcommunity.com/market/mylistings?start=0&count=1&norender=1', {}],
+      ['страница игры 730, только заголовки', base + '/gamecards/730/?l=english', { headersOnly: true }], ['страница игры 730 целиком', base + '/gamecards/730/?l=english', {}],
+      ['инвентарь Steam', `https://steamcommunity.com/inventory/${s.steamid}/753/6?l=english&count=75`, {}], ['значки', base + '/badges/?l=english', {}]];
+    for (const [name, url0, o] of list) {
+      const t = { name, hops: [] }; let url = url0; const b0 = farm.wireTotal(), t0 = Date.now();
+      try {
+        for (let hop = 0; hop < 3; hop++) {
+          const r = await farm.httpRequest(url, { cookie: s.cookie, proxy: acc.proxy, tries: 1, ...o });
+          t.hops.push({ status: r.status, body: (r.body || '').length, cookies: (r.setCookie || []).map((c) => c.split('=')[0]) });
+          if (![301, 302, 303, 307].includes(r.status) || !r.location) break;
+          const to = new URL(r.location, url); if (to.hostname !== 'steamcommunity.com' || /login/i.test(to.pathname)) break; url = to.toString();
+        }
+      } catch (e) { t.error = String(e.message || e); }
+      await farm.sleep(1500);
+      t.ms = Date.now() - t0 - 1500; t.wire = farm.wireTotal() - b0; t.eligibility = t.hops.some((h) => h.cookies.includes('webTradeEligibility'));
+      out.tests.push(t);
+    }
+  } finally { farm.closeSession(s); }
+  log('Проба сети: вход ' + out.loginBytes + ' байт; ' + out.tests.map((t) => `${t.name} — ${t.wire} байт${t.eligibility ? ', отметка есть' : ''}`).join('; '));
+  return out;
+}
 /** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
 async function dropsProbe(login, appids) {
   const acc = accounts.find((a) => a.login === login);
@@ -2341,7 +2373,7 @@ function buildReport() {
   ln(`курсы Steam: ${fx.steam ? 'свой замер по ключу TF2, ' + ago(fx.steamAt) + ' — ' + Object.entries(fx.steam).map(([c, v]) => `${c} ${+v.toPrecision(4)}`).join(', ') : 'нет'}; продажи за 30 дней: игр ${Object.values(liquidity).filter((l) => l.sales30 != null).length}`);
   ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
-  { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln(`новых соединений ${t.conns || 0} (по ~5 КБ каждое, уже в сумме); не учтено: вход аккаунтов и их постоянная связь со Steam во время фарма`); if (proxyHeal.at) ln(`самолечение прокси: перепроверено ${proxyHeal.tested}, не отвечают ${proxyHeal.bad}, пересажено аккаунтов ${proxyHeal.moved}${proxyHeal.note ? '; ' + proxyHeal.note : ''}`); }
+  { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln(`по проводу всего ${mb(farm.wireTotal())} МБ за ${farm.wire.conns} соединений с прокси (точный счёт: веб-запросы + вход аккаунтов + связь со Steam)`); ln(`новых соединений ${t.conns || 0} (по ~5 КБ каждое, уже в сумме); не учтено: вход аккаунтов и их постоянная связь со Steam во время фарма`); if (proxyHeal.at) ln(`самолечение прокси: перепроверено ${proxyHeal.tested}, не отвечают ${proxyHeal.bad}, пересажено аккаунтов ${proxyHeal.moved}${proxyHeal.note ? '; ' + proxyHeal.note : ''}`); }
   { const sl = schemesList(); ln(`\n== СПОСОБЫ (цены ${sl.at ? 'от ' + ago(sl.at) : 'ручной замер, не обновлялись'}) ==`); for (const x of sl.list) ln(`  ${x.name}: затраты ${r2(x.cost)} ₽, выход ${r2(x.out)} ₽, ${x.pct == null ? '—' : (x.pct > 0 ? '+' : '') + x.pct + '%'}; ${x.fit}; ${x.time}; ${x.traffic}; ${x.state[0]}`); }
   ln(`\n== КРАФТ ЗНАЧКОВ ==`);
   if (!craftLog.length) ln('не запускался');
@@ -2708,6 +2740,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
       else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number) });
+      else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {

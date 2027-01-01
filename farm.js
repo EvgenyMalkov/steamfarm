@@ -21,8 +21,30 @@ const { SocksProxyAgent } = require('socks-proxy-agent');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const eres = (e) => (e && e.eresult != null ? (SteamUser.EResult[e.eresult] || String(e.eresult)) : (e && e.message) || String(e));
 
+// ---------- точный счёт трафика «по проводу» ----------
+// Всё, что идёт через прокси (веб-запросы, вход аккаунта, постоянная связь со Steam), в итоге идёт по обычным соединениям с адресом прокси.
+// Считаем байты прямо на этих соединениях — это то, что видит и тарифицирует продавец прокси.
+const netMod = require('net');
+const proxyHosts = new Set(), liveSocks = new Set();
+const wire = { since: Date.now(), closed: 0, conns: 0 };
+function noteProxyHost(proxy) { try { proxyHosts.add(new URL(proxy).hostname.replace(/^\[|\]$/g, '')); } catch { /* строка прокси не разобралась — просто не считаем */ } }
+const origConnect = netMod.Socket.prototype.connect;
+netMod.Socket.prototype.connect = function (...args) {
+  try {
+    let o = args[0]; if (Array.isArray(o)) o = o[0];
+    const host = o && typeof o === 'object' ? o.host : typeof args[1] === 'string' ? args[1] : '';
+    if (host && proxyHosts.has(String(host)) && !liveSocks.has(this)) {
+      liveSocks.add(this); wire.conns++;
+      this.once('close', () => { liveSocks.delete(this); wire.closed += (this.bytesRead || 0) + (this.bytesWritten || 0); });
+    }
+  } catch { /* счётчик не должен мешать соединению */ }
+  return origConnect.apply(this, args);
+};
+const wireTotal = () => { let n = wire.closed; for (const k of liveSocks) n += (k.bytesRead || 0) + (k.bytesWritten || 0); return n; };
+
 function agentFor(proxy) {
   if (!proxy) return undefined;
+  noteProxyHost(proxy);
   return /^socks/i.test(proxy) ? new SocksProxyAgent(proxy) : new HttpsProxyAgent(proxy);
 }
 // Соединения для чтения держим открытыми и используем повторно: каждое новое соединение через прокси — это ещё и обмен ключами (несколько килобайт трафика и секунда-две времени).
@@ -32,6 +54,7 @@ function keepAgentFor(proxy) {
   if (!proxy) return undefined;
   let a = keepAgents.get(proxy);
   if (!a) {
+    noteProxyHost(proxy);
     if (keepAgents.size > 4000) { for (const x of keepAgents.values()) { try { x.destroy(); } catch { /* */ } } keepAgents.clear(); }
     const o = { keepAlive: true, maxSockets: 2, maxFreeSockets: 1, timeout: 20000 };
     a = /^socks/i.test(proxy) ? new SocksProxyAgent(proxy, o) : new HttpsProxyAgent(proxy, o);
@@ -175,7 +198,7 @@ async function fetchDrops(steamid, cookie, proxy) {
 function login(acc, opts, useToken = true) {
   return new Promise((resolve, reject) => {
     const o = { autoRelogin: !!opts.prime, dataDirectory: opts.dataDir };   // в долгом фарме купленных игр — входить заново самому
-    if (acc.proxy) o[/^socks/i.test(acc.proxy) ? 'socksProxy' : 'httpProxy'] = acc.proxy;
+    if (acc.proxy) { noteProxyHost(acc.proxy); o[/^socks/i.test(acc.proxy) ? 'socksProxy' : 'httpProxy'] = acc.proxy; }
     const user = new SteamUser(o);
     let settled = false, newToken = '';
     const fail = (err) => {
@@ -324,4 +347,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { net, traffic, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { net, traffic, wire, wireTotal, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
