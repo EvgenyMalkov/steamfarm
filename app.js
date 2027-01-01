@@ -957,15 +957,16 @@ function salesReport() {
 }
 
 // ---------------- сбор карточек на один аккаунт ----------------
-function startCollect(tradeUrl, appid, limit) {
+function startCollect(tradeUrl, appid, limit, extra = {}) {
   const to = ops.parseTradeUrl(tradeUrl);
   if (!to) return { error: 'Не похоже на ссылку на обмен. Нужна вида https://steamcommunity.com/tradeoffer/new/?partner=…&token=…' };
   collect.tradeUrl = String(tradeUrl).trim();
   const main = accounts.find((a) => a.steamid === to.partner64) || null;      // получатель есть в списке — обмены примутся сами
   let list = accounts.filter((a) => a.status === 'ok' && a.identity_secret && a.shared_secret && a.steamid !== to.partner64 && !a.locked)
     .sort((a, b) => (a.collectedAt || 0) - (b.collectedAt || 0));               // сначала те, с кого давно не собирали
+  if (extra.logins && extra.logins.length) list = list.filter((a) => extra.logins.includes(a.login));      // собрать только с этих аккаунтов
   if (limit > 0) list = list.slice(0, limit);
-  const appids = appid ? [Number(appid)] : [];
+  const appids = extra.appids && extra.appids.length ? extra.appids.map(Number) : appid ? [Number(appid)] : [];
   const run = { id: Date.now().toString(36), at: Date.now(), appid: Number(appid) || 0, to: to.partner64, mainLogin: main ? main.login : '', accounts: list.length, senders: 0, cards: 0, offers: 0, accepted: 0, acceptErrors: 0, byApp: {}, status: 'идёт', lastError: '' };
   const queue = [];
   let mainSession = null, accepting = false, senders = true;
@@ -2228,6 +2229,82 @@ function claimSummary() {
   for (const c of claimLog) { const k = c.name; const b = by[k] || (by[k] = { n: 0, lic: 0, welcome: 0, withItems: 0, items: {}, err: {}, last: 0 }); b.n++; if (c.licenses) b.lic++; if (c.welcome) b.welcome++; if (c.items.length) b.withItems++; for (const i of c.items) b.items[i] = (b.items[i] || 0) + 1; if (c.error) b.err[c.error.slice(0, 50)] = (b.err[c.error.slice(0, 50)] || 0) + 1; b.last = Math.max(b.last, c.at); }
   return by;
 }
+// ---------- хабы и продажа наборов ботам ----------
+// Хаб — свой аккаунт, на который обменами сводятся карточки с фермы. На хабе они складываются в полные наборы,
+// наборы сдаются ботам уровней за ключи TF2 (или самоцветы), остаток продаётся на площадке с одного кошелька.
+const BOTS_FILE = path.join(DATA, 'bot-sales.json');
+let botSales = readJson(BOTS_FILE, []);      // [{at, hub, bot, kind, keys, sets, cards, offer, chat, error}]
+const NUK_SIZES = Object.fromEntries(Object.entries(NUK).map(([id, g]) => [id, g.cards.length]));
+const hubOpts = () => ({ dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+/** ссылка на обмен хаба (узнаём один раз и запоминаем) и сколько на нём полных наборов */
+async function hubInfo(login) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  const s = await farm.login(acc, hubOpts());
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    acc.steamid = s.steamid;
+    if (!acc.tradeUrl) { const t = await ops.ownTradeUrl(s, acc); if (t) { acc.tradeUrl = `https://steamcommunity.com/tradeoffer/new/?partner=${t.partner}&token=${t.token}`; save(); } }
+    const cards = (await ops.getCards(s, acc)).filter((c) => !c.foil), sets = ops.countSets(cards.filter((c) => c.tradable), NUK_SIZES);
+    return { login, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
+  } finally { farm.closeSession(s); }
+}
+/** собрать карточки игр appids с аккаунтов logins (или со всех) на хаб */
+async function hubCollect(login, appids, logins, limit) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  if (!acc.tradeUrl) { const i = await hubInfo(login); if (i.error) return i; }
+  if (!acc.tradeUrl) return { error: 'не удалось узнать ссылку на обмен хаба' };
+  return startCollect(acc.tradeUrl, '', limit || 0, { appids, logins });
+}
+/**
+ * Разговор с ботом уровней от имени хаба. sell=false — только спросить (команды check), ничего не отдаём.
+ * sell=true — отправить команду продажи, дождаться встречного обмена и принять его, ТОЛЬКО если в обмене:
+ * от нас — одни карточки, полных наборов не больше keys × maxSetsPerKey; нам — не меньше keys ключей TF2; без задержки обмена.
+ */
+async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys = 0, maxSetsPerKey = 0, waitSec = 90 }) {
+  const acc = accounts.find((a) => a.login === hub);
+  if (!acc) return { error: 'нет такого хаба' };
+  if (!/^7656\d{13}$/.test(String(bot))) return { error: 'бот задаётся номером SteamID64' };
+  if (sell && !(keys > 0 && maxSetsPerKey > 0)) return { error: 'для продажи нужны keys и maxSetsPerKey' };
+  if (job && !job.finishedAt && job.active.has(hub)) return { error: 'хаб сейчас занят заданием' };
+  const rec = { at: Date.now(), hub, bot: String(bot), kind: sell ? 'sell' : 'check', keys: 0, sets: 0, cards: 0, offer: '', chat: [], error: '' };
+  const s = await farm.login(acc, hubOpts());
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    const u = s.user, onMsg = (m) => { try { if (String(m.steamid_friend) === String(bot) && rec.chat.length < 40) rec.chat.push('бот: ' + String(m.message_no_bbcode || m.message || '').slice(0, 500)); } catch { /* */ } };
+    u.chat.on('friendMessage', onMsg);
+    await farm.sleep(4000);      // список друзей приходит вскоре после входа
+    const isFriend = () => u.myFriends && u.myFriends[String(bot)] === 3;
+    if (!isFriend()) {
+      try { await u.addFriend(String(bot)); } catch (e) { if (!/DuplicateName|already/i.test(String(e.message))) rec.chat.push('заявка в друзья: ' + farm.eres(e)); }
+      for (let i = 0; i < 30 && !isFriend(); i++) await farm.sleep(2000);
+      if (!isFriend()) throw new Error('бот не принял заявку в друзья за минуту');
+    }
+    const say = async (text) => { rec.chat.push('мы: ' + text); await u.chat.sendFriendMessage(String(bot), text); await farm.sleep(7000); };
+    for (const c of commands.slice(0, 6)) await say(String(c));
+    if (sell) {
+      const until = Date.now() + waitSec * 1000; let offer = null;
+      while (Date.now() < until && !offer) { await farm.sleep(6000); const list = await ops.incomingOffers(s, acc).catch((e) => { rec.chat.push('список обменов: ' + (e.message || e)); return []; }); offer = list.find((o) => o.partner64 === String(bot)) || null; }
+      if (!offer) throw new Error('бот не прислал обмен');
+      rec.offer = offer.id;
+      const keysIn = offer.receive.filter((x) => x.appid === 440 && x.hash === 'Mann Co. Supply Crate Key').reduce((n, x) => n + x.amount, 0), otherIn = offer.receive.length - offer.receive.filter((x) => x.appid === 440 && x.hash === 'Mann Co. Supply Crate Key').length;
+      const notCards = offer.give.filter((x) => !(x.appid === 753 && /Trading Card/i.test(x.type) && !/Foil/i.test(x.type)));
+      const sets = ops.countSets(offer.give.filter((x) => x.appid === 753).map((x) => ({ appid: Number(String(x.hash).split('-')[0]), hash: x.hash, amount: x.amount })), NUK_SIZES);
+      rec.keys = keysIn; rec.sets = sets.sets; rec.cards = offer.give.length; rec.byGame = sets.byGame;
+      const why = offer.escrow ? 'обмен с задержкой' : notCards.length ? `бот просит не только карточки (${notCards.length} лишних предметов)` : keysIn < keys ? `ключей в обмене ${keysIn}, ждали ${keys}` : sets.leftover ? `в обмене ${sets.leftover} карточек сверх полных наборов` : sets.sets > Math.ceil(keysIn * maxSetsPerKey) ? `бот берёт ${sets.sets} наборов за ${keysIn} ключей — хуже ${maxSetsPerKey} за ключ` : '';
+      if (why) throw new Error('обмен не принят: ' + why);
+      await ops.acceptOffer(s, acc, offer.id, offer.partner64);
+      await farm.sleep(2500); const c = await ops.confirmAll(s, acc).catch(() => ({ done: 0 }));
+      rec.accepted = true; rec.confirmed = c.done; rec.otherIn = otherIn;
+      await farm.sleep(5000);
+    }
+    u.chat.removeListener('friendMessage', onMsg);
+  } catch (e) { rec.error = String(e.message || e).slice(0, 200); }
+  finally { farm.closeSession(s); botSales.push(rec); if (botSales.length > 2000) botSales.splice(0, botSales.length - 2000); writeJson(BOTS_FILE, botSales); }
+  log(`Бот ${bot} (${rec.kind}) с хаба ${hub}: ${rec.error || (sell ? `отдано наборов ${rec.sets}, получено ключей ${rec.keys}` : 'ответов ' + rec.chat.filter((x) => x.startsWith('бот')).length)}`);
+  return rec;
+}
 /** проба сети: какие адреса Steam отдают отметку о доступе к площадке и сколько байт по проводу стоит каждый запрос. Ничего не меняет. */
 async function cookieProbe(login) {
   const acc = login ? accounts.find((a) => a.login === login) : accounts.find((a) => a.status === 'ok' && a.shared_secret && !isBadProxy(a.proxyBase || a.proxy) && a.market && a.market.known);
@@ -2985,6 +3062,9 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number), consume: !!body.consume });
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
+      else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''));
+      else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0);
+      else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, waitSec: Number(body.waitSec) || 90 });
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));

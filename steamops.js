@@ -477,6 +477,29 @@ async function consumePlaytime(s, appid) {
   }
   return out;
 }
+/** входящие активные обмены аккаунта через веб-API Steam (ключ сессии из cookie): [{id, partner64, give: [...], receive: [...], escrow}] с описаниями предметов */
+async function incomingOffers(s, acc) {
+  const token = cookieVal(s.cookie, 'steamLoginSecure').split('||')[1] || '';
+  if (!token) throw new Error('нет ключа веб-сессии');
+  const r = await httpRequest(`https://api.steampowered.com/IEconService/GetTradeOffers/v1/?access_token=${encodeURIComponent(token)}&get_received_offers=1&active_only=1&get_descriptions=1&language=english`, { proxy: acc.proxy, timeout: 30000 });
+  const j = tryJson(r.body);
+  if (r.status !== 200 || !j || !j.response) throw new Error('список обменов: HTTP ' + r.status);
+  const desc = new Map((j.response.descriptions || []).map((d) => [`${d.appid}_${d.classid}_${d.instanceid}`, d]));
+  const item = (x) => { const d = desc.get(`${x.appid}_${x.classid}_${x.instanceid}`) || {}; return { appid: Number(x.appid), contextid: String(x.contextid), assetid: String(x.assetid), amount: Number(x.amount) || 1, hash: d.market_hash_name || '', name: d.name || '', type: d.type || '' }; };
+  return (j.response.trade_offers_received || []).filter((o) => o.trade_offer_state === 2).map((o) => ({ id: String(o.tradeofferid), partner64: (BigInt(o.accountid_other) + 76561197960265728n).toString(),
+    give: (o.items_to_give || []).map(item), receive: (o.items_to_receive || []).map(item), escrow: Number(o.escrow_end_date) || 0, message: o.message || '' }));
+}
+/** полные наборы карточек в списке: {sets, byGame: {appid: {sets, size, cards}}, leftover} — размер набора из sizes[appid], иначе по числу разных карточек */
+function countSets(cards, sizes = {}) {
+  const g = {};
+  for (const c of cards) { const id = Number(c.appid) || Number(String(c.hash).split('-')[0]); if (c.foil) continue; const x = g[id] || (g[id] = {}); x[c.hash] = (x[c.hash] || 0) + (c.amount || 1); }
+  const out = { sets: 0, byGame: {}, leftover: 0 };
+  for (const [id, m] of Object.entries(g)) {
+    const size = sizes[id] || Object.keys(m).length, counts = Object.values(m), n = Object.keys(m).length >= size ? Math.min(...counts) : 0, total = counts.reduce((a, b) => a + b, 0);
+    out.byGame[id] = { sets: n, size, cards: total }; out.sets += n; out.leftover += total - n * size;
+  }
+  return out;
+}
 /** своя ссылка на обмен аккаунта: {partner, partner64, token} или null */
 async function ownTradeUrl(s, acc) {
   const r = await profileRequest(s, acc, 'tradeoffers/privacy', {});
@@ -541,4 +564,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { profileRequest, consumePlaytime, itemDefs, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
