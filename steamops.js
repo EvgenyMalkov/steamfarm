@@ -433,6 +433,50 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   if (getBalance && bal0 != null && getBalance() != null && getBalance() < bal0 - 0.0001) return { bought: true, orderid, paid: Math.round((bal0 - getBalance()) * 100) };
   return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'снять не удалось (заявка могла исполниться или висит)') + (lastSt ? '; статус: ' + lastSt : '') };
 }
+// ---------- инвентарь Steam для игр: выпадение предметов за наигранное время ----------
+// Игры, которые «роняют» предметы через сам Steam (а не через свой сервер), делают это двумя вызовами службы инвентаря:
+// GetItemDefMeta — узнать версию списка предметов игры, ConsumePlaytime — «обменять наигранное время на предмет». Клиент игры делает ровно то же.
+const SteamUserLib = require('steam-user');
+const PSchema = require('steam-user/protobufs/generated/_load.js');
+function unified(user, method, Req, Res, data, ms = 20000) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('timeout')), ms);
+    try {
+      user._send({ msg: SteamUserLib.EMsg.ServiceMethodCallFromClient, proto: { target_job_name: method } }, PSchema[Req].encode(PSchema[Req].create(data)).finish(), (body, hdr) => {
+        clearTimeout(t);
+        try { const o = Buffer.isBuffer(body) ? PSchema[Res].toObject(PSchema[Res].decode(body), { longs: String }) : (body || {}); resolve({ eresult: hdr && hdr.proto ? hdr.proto.eresult : null, ...o }); } catch (e) { reject(e); }
+      });
+    } catch (e) { clearTimeout(t); reject(e); }
+  });
+}
+const itemDefCache = new Map();      // appid → {at, defs}
+/** список предметов игры (общий для всех аккаунтов, качается один раз напрямую, без прокси): [{itemdefid, type, name, ...}] */
+async function itemDefs(s, appid) {
+  const c = itemDefCache.get(appid);
+  if (c && Date.now() - c.at < 6 * 3600e3) return c.defs;
+  const meta = await unified(s.user, 'Inventory.GetItemDefMeta#1', 'CInventory_GetItemDefMeta_Request', 'CInventory_GetItemDefMeta_Response', { appid });
+  if (!meta.digest) throw new Error('у игры нет инвентаря Steam (код ' + meta.eresult + ')');
+  const r = await httpRequest(`https://api.steampowered.com/IGameInventory/GetItemDefArchive/v1/?appid=${appid}&digest=${encodeURIComponent(meta.digest)}`, { timeout: 60000 });
+  const defs = tryJson(String(r.body || '').replace(/\u0000+$/, '').replace(/\0+$/, ''));
+  if (!Array.isArray(defs)) throw new Error('список предметов игры не разобран (HTTP ' + r.status + ')');
+  itemDefCache.set(appid, { at: Date.now(), defs });
+  return defs;
+}
+/** забрать всё, что игра должна за наигранное время: {generators, granted: [{itemdefid, name, quantity}], errors} */
+async function consumePlaytime(s, appid) {
+  const defs = await itemDefs(s, appid), byId = new Map(defs.map((d) => [String(d.itemdefid), d]));
+  const gens = defs.filter((d) => d.type === 'playtimegenerator');
+  const out = { generators: gens.length, granted: [], errors: [] };
+  for (const g of gens.slice(0, 12)) {
+    try {
+      const r = await unified(s.user, 'Inventory.ConsumePlaytime#1', 'CInventory_ConsumePlaytime_Request', 'CInventory_Response', { appid, itemdefid: String(g.itemdefid) });
+      for (const it of tryJson(r.item_json || '[]') || []) { const d = byId.get(String(it.itemdefid)) || {}; out.granted.push({ itemdefid: String(it.itemdefid), name: d.name || d.market_hash_name || '', quantity: Number(it.quantity) || 1, tradable: d.tradable, marketable: d.marketable }); }
+      if (r.eresult && r.eresult !== 1 && out.errors.length < 3) out.errors.push('код ' + r.eresult);
+    } catch (e) { if (out.errors.length < 3) out.errors.push(String(e.message || e).slice(0, 60)); }
+    await sleep(800);
+  }
+  return out;
+}
 /** своя ссылка на обмен аккаунта: {partner, partner64, token} или null */
 async function ownTradeUrl(s, acc) {
   const r = await profileRequest(s, acc, 'tradeoffers/privacy', {});
@@ -497,4 +541,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { profileRequest, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { profileRequest, consumePlaytime, itemDefs, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };

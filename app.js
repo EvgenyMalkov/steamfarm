@@ -1978,7 +1978,7 @@ async function grindProbe(login, appid = 730) {
  * Проба «бесплатного»: на одном аккаунте взять бесплатные лицензии, при желании запустить игру и поздороваться с её сервером предметов (как это делает клиент игры),
  * потом показать, что появилось в инвентаре игры и что Steam пишет про карточки. Денег не тратит.
  */
-async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes = 2, inv = null, cards = [] } = {}) {
+async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes = 2, inv = null, cards = [], consume = false } = {}) {
   const acc = login ? accounts.find((a) => a.login === login) : accounts.find((a) => a.status === 'ok' && a.maFile !== false && !isBadProxy(a.proxyBase || a.proxy) && a.market && a.market.known && a.market.allowed);
   if (!acc) return { error: 'нет подходящего аккаунта' };
   if (job && !job.finishedAt) return { error: 'идёт задание' };
@@ -2008,6 +2008,7 @@ async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes =
         if (gc && !out.gc.some((m) => m.type === 4004)) { try { s.user.sendToGC(play, 4006, {}, Buffer.alloc(0)); } catch (e) { out.gcError = String(e.message || e); } }      // 4006 — приветствие клиента, 4004 — ответ сервера предметов
         await farm.sleep(10000);
       }
+      if (consume) { try { out.consume = await ops.consumePlaytime(s, play); } catch (e) { out.consume = { error: String(e.message || e) }; } }
       s.user.gamesPlayed([]); s.user.removeListener('receivedFromGC', onGc);
       await farm.sleep(5000);
     }
@@ -2023,6 +2024,60 @@ async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes =
   } finally { farm.closeSession(s); }
   log('Проба бесплатного: ' + JSON.stringify(out).slice(0, 700));
   return out;
+}
+/**
+ * Массовое «забрать бесплатное»: на каждом аккаунте взять бесплатные лицензии, при необходимости «зайти в игру» на несколько минут,
+ * поздороваться с её сервером предметов (так выдаются подарки за вход) и забрать предметы за наигранное время через инвентарь Steam.
+ * Денег не тратит, ничего не продаёт и не передаёт. Итог по каждому аккаунту — в data/claim.json и в сводке.
+ */
+const CLAIM_FILE = path.join(DATA, 'claim.json');
+let claimLog = readJson(CLAIM_FILE, []);      // [{at, name, login, licenses, welcome, items, error}]
+function startClaim({ licenses = [], play = 0, gc = false, consume = false, minutes = 2, limit = 0, minRub = 0, conc = 100, name = '' } = {}) {
+  if (!licenses.length && !play) return { error: 'не задано ни лицензий, ни игры' };
+  const balRub = (a) => (a.wallet && a.wallet.balance > 0 ? toRub(a.wallet.balance, a.wallet.currency) || 0 : 0);
+  let list = accounts.filter((a) => a.shared_secret && a.status === 'ok' && balRub(a) >= minRub).sort((x, y) => balRub(y) - balRub(x));
+  if (limit > 0) list = list.slice(0, limit);
+  const label = name || (play ? 'игра ' + play : 'лицензии ' + licenses.join(','));
+  const mins = Math.max(0, Math.min(180, minutes));
+  const r = runJob({ type: 'Забрать бесплатное: ' + label, list, conc: Math.max(1, Math.min(400, conc)), perProxy: 1, retry: false, worker: async (acc, me) => {
+    const rec = { at: Date.now(), name: label, login: acc.login, licenses: null, welcome: false, items: [], error: '' };
+    me.active.set(acc.login, 'вход');
+    const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+    try {
+      if (s.refreshToken) acc.refreshToken = s.refreshToken;
+      acc.steamid = s.steamid;
+      if (licenses.length) {
+        me.active.set(acc.login, 'лицензии');
+        try { const g = await s.user.requestFreeLicense(licenses); rec.licenses = (g.grantedAppIds || []).length + (g.grantedPackageIds || []).length; } catch (e) { rec.licenses = 0; rec.error = 'лицензия: ' + farm.eres(e); }
+        await farm.sleep(2000);
+      }
+      if (play) {
+        const onGc = (appid, type) => { if (appid === play && type === 4004) rec.welcome = true; };
+        s.user.on('receivedFromGC', onGc);
+        s.user.gamesPlayed([play]);
+        const end = Date.now() + mins * 60000 + 8000;
+        while (Date.now() < end && !me.stop) {
+          me.active.set(acc.login, `в игре, осталось ${Math.max(0, Math.ceil((end - Date.now()) / 60000))} мин`);
+          if (gc && !rec.welcome) { try { s.user.sendToGC(play, 4006, {}, Buffer.alloc(0)); } catch { /* */ } }
+          await farm.sleep(gc && !rec.welcome ? 8000 : 20000);
+          if (gc && rec.welcome && !consume && !mins) break;
+        }
+        if (consume) { me.active.set(acc.login, 'забираю предметы'); try { const c = await ops.consumePlaytime(s, play); rec.items = c.granted.map((i) => i.name || i.itemdefid); if (c.errors.length && !rec.items.length) rec.error = 'предметы: ' + c.errors[0]; } catch (e) { rec.error = 'предметы: ' + String(e.message || e).slice(0, 80); } }
+        s.user.gamesPlayed([]); s.user.removeListener('receivedFromGC', onGc);
+        await farm.sleep(1500);
+      }
+    } finally { farm.closeSession(s); claimLog.push(rec); if (claimLog.length > 30000) claimLog.splice(0, claimLog.length - 30000); if (claimLog.length % 25 === 0) writeJson(CLAIM_FILE, claimLog); }
+    if (rec.error && !rec.items.length && !rec.welcome && !rec.licenses) throw new Error(rec.error);
+    return true;
+  } });
+  if (r.error) return r;
+  const fin = setInterval(() => { if (!job || job.finishedAt) { clearInterval(fin); writeJson(CLAIM_FILE, claimLog); } }, 2000);
+  return { ok: true, msg: `Забрать бесплатное (${label}): ${list.length} акк.` };
+}
+function claimSummary() {
+  const by = {};
+  for (const c of claimLog) { const k = c.name; const b = by[k] || (by[k] = { n: 0, lic: 0, welcome: 0, withItems: 0, items: {}, err: {}, last: 0 }); b.n++; if (c.licenses) b.lic++; if (c.welcome) b.welcome++; if (c.items.length) b.withItems++; for (const i of c.items) b.items[i] = (b.items[i] || 0) + 1; if (c.error) b.err[c.error.slice(0, 50)] = (b.err[c.error.slice(0, 50)] || 0) + 1; b.last = Math.max(b.last, c.at); }
+  return by;
 }
 /** проба сети: какие адреса Steam отдают отметку о доступе к площадке и сколько байт по проводу стоит каждый запрос. Ничего не меняет. */
 async function cookieProbe(login) {
@@ -2379,6 +2434,7 @@ function buildReport() {
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
   { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln(`по проводу всего ${mb(farm.wireTotal())} МБ за ${farm.wire.conns} соединений с прокси (точный счёт: веб-запросы + вход аккаунтов + связь со Steam)`); ln(`новых соединений ${t.conns || 0} (по ~8 КБ каждое, уже в сумме); не учтено: вход аккаунтов и их постоянная связь со Steam во время фарма`); if (proxyHeal.at) ln(`самолечение прокси: перепроверено ${proxyHeal.tested}, не отвечают ${proxyHeal.bad}, пересажено аккаунтов ${proxyHeal.moved}${proxyHeal.note ? '; ' + proxyHeal.note : ''}`); }
   { const sl = schemesList(); ln(`\n== СПОСОБЫ (цены ${sl.at ? 'от ' + ago(sl.at) : 'ручной замер, не обновлялись'}) ==`); for (const x of sl.list) ln(`  ${x.name}: затраты ${r2(x.cost)} ₽, выход ${r2(x.out)} ₽, ${x.pct == null ? '—' : (x.pct > 0 ? '+' : '') + x.pct + '%'}; ${x.fit}; ${x.time}; ${x.traffic}; ${x.state[0]}`); }
+  { const cs = claimSummary(); if (Object.keys(cs).length) { ln(`\n== ЗАБРАТЬ БЕСПЛАТНОЕ ==`); for (const [k, b] of Object.entries(cs)) ln(`  ${k}: аккаунтов ${b.n}, лицензия выдана ${b.lic}, сервер предметов ответил ${b.welcome}, с предметами ${b.withItems}; предметы: ${Object.entries(b.items).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([i, n]) => i + ' ×' + n).join(', ') || '—'}; ошибки: ${Object.entries(b.err).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([e, n]) => e + ' ×' + n).join('; ') || 'нет'}`); } }
   ln(`\n== КРАФТ ЗНАЧКОВ ==`);
   if (!craftLog.length) ln('не запускался');
   for (const c of craftLog.slice(-12)) ln(`  ${new Date(c.at).toISOString().slice(5, 16).replace('T', ' ')} ${c.login}: игра ${c.appid}, куплено карточек ${c.bought}, потрачено ${c.spent ?? '?'}, значок ${c.crafted ? 'скрафчен' : 'нет'}, выпало: ${(c.got || c.drops || []).join(', ') || '—'}, самоцветов ${c.gems}; шаги: ${c.steps.slice(-4).join(' → ')}`);
@@ -2743,7 +2799,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/marketcheck') out = startMarketCheck({ minRub: Number(body.minRub) || 11, limit: Number(body.limit) || 0, conc: Number(body.conc) || 60, recheck: !!body.recheck });
       else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
-      else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number) });
+      else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number), consume: !!body.consume });
+      else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
