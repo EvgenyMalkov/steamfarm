@@ -1651,8 +1651,9 @@ async function craftWorker(acc, me, o) {
     if (balStart == null) throw new Error('баланс кошелька не получен');
     noteBalance(acc, balStart);
     const curId = WCUR[o.cur][0], budget = Math.round(o.maxLocal * 100);
+    const again = async (fn, n = 3) => { for (let i = 0; ; i++) { try { return await fn(); } catch (e) { if (i >= n - 1 || !/timeout|ECONN|socket|HTTP 5/i.test(String(e.message))) throw e; await farm.sleep(4000); } } };
     step('инвентарь');
-    const items = await ops.getCommunityItems(s, acc);
+    const items = await again(() => ops.getCommunityItems(s, acc));
     const have = new Set(items.filter((i) => i.cls === 2 && !i.foil && i.appid === o.appid).map((i) => i.hash)), need = o.names.filter((h) => !have.has(h));
     const caps = {}; let total = 0;
     for (const h of need) {            // потолок цены: середина настоящих продаж за 3 дня плюс треть
@@ -1677,7 +1678,7 @@ async function craftWorker(acc, me, o) {
     rec.crafted = true; rec.drops = c.items; acc.badge730 = { level: c.level || ((acc.badge730 && acc.badge730.level) || 0) + 1, at: Date.now() };
     if (o.grind) {
       step('самоцветы'); await farm.sleep(5000);
-      const old = new Set(items.map((i) => i.assetid)), fresh = (await ops.getCommunityItems(s, acc)).filter((i) => !old.has(i.assetid));
+      const old = new Set(items.map((i) => i.assetid)), fresh = (await again(() => ops.getCommunityItems(s, acc))).filter((i) => !old.has(i.assetid));
       rec.got = fresh.map((i) => i.name);
       for (const it of fresh.filter((i) => i.appid === o.appid && (i.cls === 3 || i.cls === 4))) { rec.gems += await ops.grindIntoGems(s, acc, it); await farm.sleep(1500); }
     }

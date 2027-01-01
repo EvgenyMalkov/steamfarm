@@ -395,7 +395,9 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   const sid = cookieVal(s.cookie, 'sessionid'), ref = `https://steamcommunity.com/market/listings/753/${encodeURIComponent(hash)}`;
   const place = (confirmation) => httpRequest('https://steamcommunity.com/market/createbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref),
     form: { sessionid: sid, currency: currencyId, appid: 753, market_hash_name: hash, price_total: maxPrice, tradefee_tax: 0, quantity: 1, billing_state: '', save_my_address: 0, ...(confirmation ? { confirmation } : {}) } });
-  let r = await place(), j = tryJson(r.body);
+  let r, j;
+  try { r = await place(); j = tryJson(r.body); }
+  catch (e) { throw new Error('заявка на покупку: ' + (e.message || e) + ' — могла встать, проверь инвентарь перед повтором'); }
   for (let i = 0; i < 2 && j && !j.buy_orderid && (j.need_confirmation || j.confirmation); i++) {       // заявку надо подтвердить в мобильном приложении
     const cid = (j.confirmation && j.confirmation.confirmation_id) || j.confirmation_id || '';
     if (onState) onState('подтверждаю заявку');
@@ -407,10 +409,13 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   const orderid = String(j.buy_orderid);
   for (let t = 0; t < waitSec; t += 5) {
     await sleep(5000);
-    const st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref) })).body);
+    let st = null;
+    try { st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), timeout: 20000 })).body); }
+    catch { /* прокси моргнул — заявка уже стоит, просто спросим ещё раз */ }
     if (st && st.success == 1 && (st.purchased == 1 || Number(st.quantity_remaining) === 0 || (st.purchases || []).length)) return { bought: true, orderid, paid: (st.purchases || []).reduce((n, x) => n + (Number(x.price_total) || 0), 0) || null };
   }
-  const c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid } })).body);
+  let c = null;
+  for (let i = 0; i < 3 && !(c && c.success == 1); i++) { try { c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid } })).body); } catch { await sleep(3000); } }
   return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'СНЯТЬ НЕ УДАЛОСЬ, заявка висит') };
 }
 /** скрафтить значок игры на один уровень; возвращает {level, items: [названия выпавшего]} */
