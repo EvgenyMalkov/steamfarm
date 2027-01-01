@@ -444,7 +444,7 @@ function unified(user, method, Req, Res, data, ms = 20000) {
     try {
       user._send({ msg: SteamUserLib.EMsg.ServiceMethodCallFromClient, proto: { target_job_name: method } }, PSchema[Req].encode(PSchema[Req].create(data)).finish(), (body, hdr) => {
         clearTimeout(t);
-        try { const o = Buffer.isBuffer(body) ? PSchema[Res].toObject(PSchema[Res].decode(body), { longs: String }) : (body || {}); resolve({ eresult: hdr && hdr.proto ? hdr.proto.eresult : null, ...o }); } catch (e) { reject(e); }
+        try { const buf = Buffer.isBuffer(body) ? body : body && typeof body.toBuffer === 'function' ? body.toBuffer() : null; const o = buf ? PSchema[Res].toObject(PSchema[Res].decode(buf), { longs: String }) : (body || {}); resolve({ eresult: hdr && hdr.proto ? hdr.proto.eresult : null, rawBytes: buf ? buf.length : -1, ...o }); } catch (e) { reject(e); }
       });
     } catch (e) { clearTimeout(t); reject(e); }
   });
@@ -455,7 +455,7 @@ async function itemDefs(s, appid) {
   const c = itemDefCache.get(appid);
   if (c && Date.now() - c.at < 6 * 3600e3) return c.defs;
   const meta = await unified(s.user, 'Inventory.GetItemDefMeta#1', 'CInventory_GetItemDefMeta_Request', 'CInventory_GetItemDefMeta_Response', { appid });
-  if (!meta.digest) throw new Error('у игры нет инвентаря Steam (код ' + meta.eresult + ')');
+  if (!meta.digest) throw new Error('у игры нет инвентаря Steam (код ' + meta.eresult + ', байт ' + meta.rawBytes + ', поля ' + Object.keys(meta).join(',') + ')');
   const r = await httpRequest(`https://api.steampowered.com/IGameInventory/GetItemDefArchive/v1/?appid=${appid}&digest=${encodeURIComponent(meta.digest)}`, { timeout: 60000 });
   const defs = tryJson(String(r.body || '').replace(/\u0000+$/, '').replace(/\0+$/, ''));
   if (!Array.isArray(defs)) throw new Error('список предметов игры не разобран (HTTP ' + r.status + ')');
@@ -466,7 +466,7 @@ async function itemDefs(s, appid) {
 async function consumePlaytime(s, appid) {
   const defs = await itemDefs(s, appid), byId = new Map(defs.map((d) => [String(d.itemdefid), d]));
   const gens = defs.filter((d) => d.type === 'playtimegenerator');
-  const out = { generators: gens.length, granted: [], errors: [] };
+  const out = { generators: gens.length, defs: defs.length, types: defs.reduce((m, d) => { m[d.type || '?'] = (m[d.type || '?'] || 0) + 1; return m; }, {}), gen: gens.slice(0, 6).map((g) => ({ id: String(g.itemdefid), name: g.name, bundle: String(g.bundle || '').slice(0, 80), interval: g.drop_interval, window: g.drop_window, max: g.drop_max_per_window })), granted: [], errors: [] };
   for (const g of gens.slice(0, 12)) {
     try {
       const r = await unified(s.user, 'Inventory.ConsumePlaytime#1', 'CInventory_ConsumePlaytime_Request', 'CInventory_Response', { appid, itemdefid: String(g.itemdefid) });
