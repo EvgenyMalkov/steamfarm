@@ -1,6 +1,6 @@
 {
   "name": "steamfarm",
-  "version": "0.9.52",
+  "version": "0.9.53",
   "private": true,
   "description": "Панель управления фермой аккаунтов Steam",
   "main": "app.js",

@@ -1803,9 +1803,16 @@ async function craftWorker(acc, me, o) {
       caps[h] = Math.ceil(ph.median * 100 * 1.35) + 1; total += caps[h];
       await farm.sleep(1500);
     }
-    if (total > budget) throw new Error(`карточки стоят до ${total / 100}, лимит на аккаунт ${budget / 100}`);
-    if (total > Math.round(balStart * 100)) throw new Error('на кошельке не хватает');
+    const manual = o.capLocal > 0;      // потолок задан вручную: он с запасом, поэтому лимит аккаунта сверяем по ходу покупок, а не по сумме потолков
+    if (!manual && total > budget) throw new Error(`карточки стоят до ${total / 100}, лимит на аккаунт ${budget / 100}`);
+    if (!manual && total > Math.round(balStart * 100)) throw new Error('на кошельке не хватает');
     for (const h of need) {
+      if (manual) {
+        let now = balStart; try { const v = await bal(); if (v != null && isFinite(v)) now = v; } catch { /* остаёмся на прежнем балансе */ }
+        const spent = Math.max(0, Math.round((balStart - now) * 100)), room = Math.min(budget - spent, Math.round(now * 100));
+        caps[h] = Math.min(caps[h], room);
+        if (caps[h] < 100) throw new Error(`лимит аккаунта исчерпан: потрачено ${spent / 100} из ${budget / 100}`);
+      }
       step(`покупаю ${h}, не дороже ${caps[h] / 100}`);
       const b = await ops.buyCommodity(s, acc, h, caps[h], curId, { onState: (t) => me.active.set(acc.login, t), getBalance: bal });
       if (!b.bought) {        // последняя проверка — сам инвентарь
