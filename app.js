@@ -1090,6 +1090,13 @@ const SALE_END = Date.UTC(2027, 0, 4, 18, 0);                             // к�
 const sPrice = (k) => { const p = schemeData.prices[k]; return p && p.median > 0 ? p.median : SCHEME_DEFAULTS[k]; };
 const sNet = (buyer) => buyer / 1.15;                                     // сколько получает продавец с цены покупателя (комиссия площадки ~13%)
 const schemeRun = { running: false, note: '' };
+// идеи, найденные разведкой, но ещё не проверенные на аккаунтах: [дата, название, суть, что проверить]
+const SCHEME_IDEAS = [
+  ['01.01.2027', 'Наборы карточек — ботам за ключи TF2', 'Боты уровней покупают полные наборы: в объявлениях от 9 до 23 наборов за ключ, то есть примерно 8–20 ₽ за набор при ключе около 178 ₽. Это прямой выход в ключи без площадки.', 'Карточки, купленные на площадке, неделю нельзя передать; с фарма — можно сразу. Узнать реальный курс и лимит на одну игру у 2–3 ботов.'],
+  ['01.01.2027', 'Чулок TF2 (Smissmas, до 7 января)', 'Каждый, кто заходит в TF2 во время события, получает подарочный чулок с предметами.', 'Передаются ли и продаются ли предметы из чулка на бесплатных аккаунтах и может ли программа «зайти в игру» без клиента.'],
+  ['01.01.2027', 'Бесплатное дополнение к бесплатной игре', 'Раздача World of Warships давала карточки, потому что это дополнение к бесплатной игре. Обычные раздачи «навсегда» карточек не дают.', 'Сейчас раздаётся The Gloaming Hand — First Light Pack: проверить, есть ли у игры карточки и даёт ли дополнение выпадение.'],
+  ['01.01.2027', 'Самоцветы → наборы карточек → продажа', 'Из самоцветов можно собрать набор карточек игры, которая есть на аккаунте, и продать дороже затрат. Известная схема, выгодна не для всех игр.', 'Посчитать по играм, которые уже есть на аккаунтах (у всех есть CS2): цена набора из 3 карточек против цены самоцветов.'],
+];
 /** раз в сутки и по кнопке: несколько запросов истории продаж из-под одного рублёвого аккаунта */
 async function refreshSchemes(why) {
   if (schemeRun.running) return { error: 'Цены уже обновляются' };
@@ -1144,7 +1151,8 @@ function schemesBlock() {
 <td style="white-space:normal;max-width:30ch">${esc(x.fit)}</td><td style="white-space:normal">${esc(x.time)}<div class="mut">${esc(x.traffic)}</div></td><td style="white-space:normal">${badge(esc(x.state[0]), x.state[1])}${x.action ? `<div style="margin-top:6px"><a href="${x.action}">Перейти</a></div>` : ''}</td></tr>`).join('');
   return `<div class="panel"><div class="head"><h3 style="margin:0">Способы потратить кошелёк с выгодой</h3><form style="margin:0" onsubmit="post('/api/schemes/refresh',{},{stay:true});return false"><button${schemeRun.running ? ' disabled' : ''}>Обновить цены</button></form></div>
 <p class="sub" style="margin:8px 0 12px">«Затраты» и «выход» — на один значок или один набор, в рублях. Выход считается по цене продажи после комиссии площадки: карточка распродажи ${nf(s.sale, 1)} ₽, тысяча самоцветов ${nf(s.gem * 1000, 1)} ₽. ${s.at ? 'Цены обновлены ' + ago(s.at) + '.' : 'Цены — ручной замер 31 декабря – 1 января, ещё не обновлялись.'}${schemeRun.note ? ' Последняя ошибка: ' + esc(schemeRun.note) + '.' : ''} Трафик — оценка.</p>
-<div class="wrap"><table><thead><tr><th>Способ</th><th class="num">Затраты</th><th class="num">Выход</th><th class="num">Прибыль</th><th>Кому подходит</th><th>Время и трафик</th><th>Состояние</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+<div class="wrap"><table><thead><tr><th>Способ</th><th class="num">Затраты</th><th class="num">Выход</th><th class="num">Прибыль</th><th>Кому подходит</th><th>Время и трафик</th><th>Состояние</th></tr></thead><tbody>${rows}</tbody></table></div>
+<h3 style="margin:16px 0 8px">Идеи на проверке</h3><div class="wrap"><table><thead><tr><th>Идея</th><th>Суть</th><th>Что проверить</th></tr></thead><tbody>${SCHEME_IDEAS.map(([d, n, t, c]) => `<tr><td style="white-space:normal"><b>${esc(n)}</b><div class="mut">${esc(d)}</div></td><td style="white-space:normal;max-width:48ch">${esc(t)}</td><td style="white-space:normal;max-width:44ch">${esc(c)}</td></tr>`).join('')}</tbody></table></div></div>`;
 }
 
 function pageScheme() {
