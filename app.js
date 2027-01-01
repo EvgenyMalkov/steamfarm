@@ -70,6 +70,7 @@ const DEFAULTS = {
   updateToken: '',          // ключ на чтение — нужен, только если репозиторий закрытый
   retryRounds: 2,           // сколько раз в конце задания повторять аккаунты, у которых Steam или прокси не ответили (каждый раз через другой прокси)
   marketUseProxies: 1,      // запросы рынка к Steam пускать через загруженные прокси (1 — да, 0 — напрямую)
+  backgroundCollect: false, // фоновые сборы рынка и цен карточек по расписанию: выключены, пока идёт работа с площадкой — они расходуют тот же лимит запросов Steam (429)
   marketEveryHours: 6,      // как часто программа сама обновляет данные рынка (0 — только по кнопке)
   salesSyncEveryHours: 6,   // как часто программа сама обходит аккаунты с лотами и считает продажи (0 — только по кнопке)
   minCardPrice: 0.03,       // не выставлять карточку дешевле этой цены для покупателя (в валюте кошелька)
@@ -1744,6 +1745,30 @@ async function transferProbe(fromLogin, toLogin) {
   log(`Проба передачи ${from.login} → ${to.login}: ${out.items.map((i) => `${i.name} (${i.kind}; передать ${i.tradable ? 'можно' : 'нельзя'}, продать ${i.marketable ? 'можно' : 'нельзя'})`).join('; ') || 'предметов нет'}; ${out.error ? 'ошибка: ' + out.error : 'получено ' + (out.received || '—')}`);
   return out;
 }
+/**
+ * Лёгкая проверка площадки на аккаунтах с деньгами: вход → страница площадки (в ней отметка о доступе) → уровень значка CS2.
+ * Идёт медленно: мало аккаунтов сразу и по одному на прокси, чтобы не упираться в лимит запросов Steam.
+ */
+function startMarketCheck({ minRub = 11, limit = 0, conc = 60, recheck = false } = {}) {
+  const balRub = (a) => (a.wallet && a.wallet.balance > 0 ? toRub(a.wallet.balance, a.wallet.currency) || 0 : 0);
+  let list = accounts.filter((a) => a.shared_secret && !a.limited && a.status === 'ok' && balRub(a) >= minRub && (recheck || !(a.market && a.market.known && Date.now() - a.market.at < 24 * 3600e3)))
+    .sort((x, y) => balRub(y) - balRub(x));
+  if (limit > 0) { const step = Math.max(1, Math.floor(list.length / limit)); list = list.filter((_, i) => i % step === 0).slice(0, limit); }
+  return runJob({ type: 'Проверка площадки', list, conc: Math.max(1, Math.min(300, conc)), perProxy: 1, retry: false, worker: async (acc, me) => {
+    me.active.set(acc.login, 'вход');
+    const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+    try {
+      if (s.refreshToken) acc.refreshToken = s.refreshToken;
+      acc.steamid = s.steamid;
+      if (s.user.wallet) noteBalance(acc, s.user.wallet.balance);
+      me.active.set(acc.login, 'площадка');
+      acc.market = await ops.marketAccess(s, acc);
+      if (acc.market.known && acc.market.allowed) { me.active.set(acc.login, 'значок CS2'); await farm.sleep(1500); try { const lv = await ops.badgeLevel(s, acc, 730); if (lv != null) acc.badge730 = { level: lv, at: Date.now() }; } catch { /* */ } }
+      if (!acc.market.known) throw new Error('площадка: ' + acc.market.note);
+      return true;
+    } finally { farm.closeSession(s); }
+  } });
+}
 /** проба самоцветов: перевести в самоцветы фон и смайлик, оставшиеся после последнего крафта (или на указанном аккаунте). Необратимо, но только для этих предметов. */
 async function grindProbe(login, appid = 730) {
   const rec = [...craftLog].reverse().find((c) => c.crafted && (!login || c.login === login));
@@ -1899,7 +1924,7 @@ async function collectCards(why) {
   })().catch((e) => { Object.assign(cardsRun, { running: false, finishedAt: Date.now(), note: String(e.message || e) }); log('Карточки: сбор с площадки упал — ' + (e.message || e)); });
   return { ok: true, msg: `Собираю с площадки историю продаж карточек по ${ids.length} играм — около ${Math.max(1, Math.round(ids.length * 2 * 4 / 60 / (Number(CFG.cardScouts) || 4)))} мин` };
 }
-const cardsDue = () => !process.env.FARM_FAKE && CFG.cardsEveryHours > 0 && !cardsRun.running && !marketRunning && Date.now() - (cardsRun.finishedAt || cardsRun.startedAt || Object.values(liquidity).filter((l) => l.src === 'own').reduce((m, l) => Math.max(m, l.at), 0)) > CFG.cardsEveryHours * 3600e3 && marketData().d;
+const cardsDue = () => !process.env.FARM_FAKE && CFG.backgroundCollect && CFG.cardsEveryHours > 0 && !cardsRun.running && !marketRunning && Date.now() - (cardsRun.finishedAt || cardsRun.startedAt || Object.values(liquidity).filter((l) => l.src === 'own').reduce((m, l) => Math.max(m, l.at), 0)) > CFG.cardsEveryHours * 3600e3 && marketData().d;
 setTimeout(() => { if (cardsDue()) collectCards('после запуска'); }, 120e3).unref();
 setInterval(() => { if (cardsDue()) collectCards('по расписанию'); }, 10 * 60e3).unref();
 function cardsPanel() {
@@ -2002,7 +2027,7 @@ function startMarket(why) {
 }
 // сам обновляет данные рынка: при запуске, если они устарели, и дальше по расписанию
 setInterval(() => {
-  if (!CFG.marketEveryHours || marketRunning || process.env.FARM_FAKE || running()) return;   // пока идёт задание по аккаунтам, рынок сам не стартует — не делим с ним прокси
+  if (!CFG.backgroundCollect || !CFG.marketEveryHours || marketRunning || process.env.FARM_FAKE || running()) return;   // пока идёт задание по аккаунтам, рынок сам не стартует — не делим с ним прокси
   const d = marketData().d;
   if (!d || Date.now() - d.updated > CFG.marketEveryHours * 3600e3) startMarket('по расписанию');
 }, 60e3).unref();
@@ -2448,6 +2473,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
       else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '', capRub: Number(body.capRub) || 0 });
+      else if (u.pathname === '/api/marketcheck') out = startMarketCheck({ minRub: Number(body.minRub) || 11, limit: Number(body.limit) || 0, conc: Number(body.conc) || 60, recheck: !!body.recheck });
       else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
