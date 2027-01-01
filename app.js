@@ -369,6 +369,38 @@ function fixProxies() {
   log(`Прокси: ${before} аккаунтов пересажены с ${bad.length} неотвечающих прокси на рабочие`);
   return { ok: true, msg: `Пересажено аккаунтов: ${before}` };
 }
+/**
+ * Самолечение после задания: прокси, которые в работе подряд не отвечали или не приняли пароль (407), перепроверяются маленьким запросом;
+ * не ответившие помечаются плохими, их аккаунты пересаживаются на рабочие. Сами адреса из списка не удаляются — это делает «Удалить неотвечающие».
+ */
+const proxyHeal = { running: false, at: 0, tested: 0, bad: 0, moved: 0, note: '' };
+function healProxies() {
+  if (proxyHeal.running || proxyTest.running || proxyPrune.running || !proxies.length || proxies.some(isTemplate)) return;
+  const known = new Set(proxies);
+  const sus = [...farm.net.byProxy.entries()].filter(([p, v]) => known.has(p) && !isBadProxy(p) && (v.streak >= 3 || v.auth > 0)).map(([p]) => p).slice(0, 400);
+  if (!sus.length) return;
+  proxyHeal.running = true;
+  (async () => {
+    let i = 0; const dead = [];
+    await Promise.all(Array.from({ length: Math.min(40, sus.length) }, async () => {
+      while (i < sus.length) {
+        const p = sus[i++]; let ok = false, err = '';
+        for (let k = 0; k < 2 && !ok; k++) { try { const r = await farm.httpRequest('https://steamcommunity.com/robots.txt', { proxy: p, timeout: 12000, tries: 1 }); ok = r.status > 0 && r.status < 500 && r.status !== 407; if (!ok) err = 'HTTP ' + r.status; } catch (e) { err = String(e.message || e).slice(0, 60); } }
+        farm.net.byProxy.delete(p);
+        if (ok) proxyHealth.by[p] = { ok: true, ms: 0 }; else { proxyHealth.by[p] = { ok: false, err }; dead.push(p); }
+      }
+    }));
+    let moved = 0, note = '';
+    const allBad = proxies.filter(isBadProxy).length;
+    if (dead.length && !running()) {
+      if (allBad > proxies.length * 0.6) note = 'плохих больше 60% — похоже на общий сбой, аккаунты не трогаю';
+      else { moved = accounts.filter((a) => isBadProxy(a.proxyBase || a.proxy)).length; assignProxies(false); flush(); }
+    } else if (dead.length) note = 'идёт задание — пересажу после него';
+    writeJson(PROXY_HEALTH_FILE, proxyHealth);
+    Object.assign(proxyHeal, { running: false, at: Date.now(), tested: sus.length, bad: dead.length, moved, note });
+    log(`Прокси: после задания перепроверено ${sus.length} подозрительных — не отвечают ${dead.length}, пересажено аккаунтов ${moved}${note ? '; ' + note : ''}`);
+  })().catch((e) => { proxyHeal.running = false; log('Прокси: самолечение упало — ' + (e.message || e)); });
+}
 function assignProxies(all) {
   if (!proxies.length) return;
   const good = proxies.filter((p) => !isBadProxy(p));
@@ -533,7 +565,7 @@ function runJob({ type, list, conc, perProxy, worker, retry = true }) {
         .finally(() => { if (final) me.done++; me.active.delete(acc.login); busy.set(k, busy.get(k) - 1); active--; save(); });
     }
     if (!pending.length && !active) {
-      me.finishedAt = Date.now(); flush();
+      me.finishedAt = Date.now(); flush(); setTimeout(healProxies, 3000);
       jobsHistory.unshift({ id: me.id, type, startedAt: me.startedAt, finishedAt: me.finishedAt, total: me.total, done: me.done, ok: me.ok, fail: me.fail, retried: me.retried, fixed: me.fixed, stopped: me.stop, dropped: me.dropped, errors: me.errors, errList: me.errList });
       jobsHistory = jobsHistory.slice(0, 100); writeJson(JOBS_FILE, jobsHistory);
       log(`${type} — завершено: успешно ${me.ok}, с ошибкой ${me.fail}` + (me.retried ? `; повторных попыток ${me.retried}, из них помогло ${me.fixed}` : '') + (me.stop ? ' (остановлено)' : ''));
@@ -1187,7 +1219,7 @@ function pageProxies() {
 <div class="panel"><h3>Проверка прокси</h3><p class="sub">${proxyHealth.at ? `Последняя проверка ${ago(proxyHealth.at)}: отвечают ${nf(hOk)} из ${nf(h.length)}.` : 'Ещё не запускалась.'}${proxyTest.running ? ` Идёт: ${nf(proxyTest.done)} из ${nf(proxyTest.total)}.` : ''} Каждый адрес получает маленький запрос к Steam, две попытки по 15 секунд.</p>
 <div class="form"><form style="margin:0" onsubmit="post('/api/proxies/test',{},{stay:true});return false"><button class="pri"${proxyTest.running ? ' disabled' : ''}>Проверить все</button></form>
 <form style="margin:0" onsubmit="return ask('Удалить из списка прокси, которые не ответили? Перед удалением каждый проверяется ещё раз, удалённые строки сохраняются в папке data. Их аккаунты пересядут на оставшиеся прокси.',()=>post('/api/proxies/prune',{},{stay:true}))"><button class="dng"${proxyTest.running || proxyPrune.running || !h.length ? ' disabled' : ''}>Удалить неотвечающие</button></form></div></div>
-<div class="panel"><h3>Куда уходит трафик</h3>${rows ? `<div class="wrap"><table><thead><tr><th>Запросы</th><th class="num">Штук</th><th class="num">Всего</th><th class="num">На один</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyBox('С запуска программы запросов через прокси ещё не было.')}<p class="hint" style="margin:10px 0 0">Считаются веб-запросы программы. Постоянное соединение аккаунтов со Steam во время фарма сюда не входит. Повторов после обрыва: ${nf(nt.retried)}; таймаутов: ${nf(nt.timeouts)}; нестабильных прокси (ошибок больше, чем ответов): ${nf(flaky)}.</p></div>`;
+<div class="panel"><h3>Куда уходит трафик</h3>${rows ? `<div class="wrap"><table><thead><tr><th>Запросы</th><th class="num">Штук</th><th class="num">Всего</th><th class="num">На один</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyBox('С запуска программы запросов через прокси ещё не было.')}<p class="hint" style="margin:10px 0 0">Считается по самим соединениям: всё, что реально ушло и пришло, плюс около 5 КБ на каждое новое соединение (их было ${nf(tr.conns || 0)}). Вход аккаунта и его постоянная связь со Steam во время фарма сюда не входят. ${proxyHeal.at ? `После последнего задания перепроверено ${nf(proxyHeal.tested)} подозрительных прокси: не отвечают ${nf(proxyHeal.bad)}, пересажено аккаунтов ${nf(proxyHeal.moved)}${proxyHeal.note ? ' (' + esc(proxyHeal.note) + ')' : ''}.` : 'После каждого задания прокси, которые подряд не отвечали, перепроверяются сами, их аккаунты пересаживаются.'} Повторов после обрыва: ${nf(nt.retried)}; таймаутов: ${nf(nt.timeouts)}; нестабильных прокси (ошибок больше, чем ответов): ${nf(flaky)}.</p></div>`;
   return page('Прокси и трафик', '/proxies', body, { live: true });
 }
 function pageArchive() {
@@ -1893,6 +1925,7 @@ function startMarketCheck({ minRub = 11, limit = 0, conc = 60, recheck = false }
   let list = accounts.filter((a) => a.shared_secret && !a.limited && a.status === 'ok' && balRub(a) >= minRub && (recheck || !(a.market && a.market.known && Date.now() - a.market.at < 24 * 3600e3)))
     .sort((x, y) => balRub(y) - balRub(x));
   if (limit > 0) { const step = Math.max(1, Math.floor(list.length / limit)); list = list.filter((_, i) => i % step === 0).slice(0, limit); }
+  const mGate = { until: 0, hits: 0 };
   return runJob({ type: 'Проверка площадки', list, conc: Math.max(1, Math.min(300, conc)), perProxy: 1, retry: false, worker: async (acc, me) => {
     me.active.set(acc.login, 'вход');
     const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
@@ -1900,8 +1933,14 @@ function startMarketCheck({ minRub = 11, limit = 0, conc = 60, recheck = false }
       if (s.refreshToken) acc.refreshToken = s.refreshToken;
       acc.steamid = s.steamid;
       if (s.user.wallet) noteBalance(acc, s.user.wallet.balance);
+      while (Date.now() < mGate.until && !me.stop) { me.active.set(acc.login, 'Steam просит притормозить — жду'); await farm.sleep(3000); }
+      if (me.stop) return true;
       me.active.set(acc.login, 'площадка');
       acc.market = await ops.marketAccess(s, acc);
+      if (!acc.market.known && /HTTP 429/.test(acc.market.note || '')) {      // Steam ограничил частоту: все ждут, пауза растёт; если не отпускает — задание останавливается, а не жжёт трафик
+        mGate.hits++; mGate.until = Date.now() + Math.min(600, 60 * mGate.hits) * 1000;
+        if (mGate.hits >= 8) { me.stop = true; log('Проверка площадки: Steam восемь раз подряд ответил 429 — останавливаюсь, продолжить можно позже'); }
+      } else if (acc.market.known) mGate.hits = 0;
       if (acc.market.known && acc.market.allowed) { me.active.set(acc.login, 'значок CS2'); await farm.sleep(1500); try { const lv = await ops.badgeLevel(s, acc, 730); if (lv != null) acc.badge730 = { level: lv, at: Date.now() }; } catch { /* */ } }
       if (!acc.market.known) throw new Error('площадка: ' + acc.market.note);
       return true;
@@ -2252,7 +2291,7 @@ function buildReport() {
   ln(`курсы Steam: ${fx.steam ? 'свой замер по ключу TF2, ' + ago(fx.steamAt) + ' — ' + Object.entries(fx.steam).map(([c, v]) => `${c} ${+v.toPrecision(4)}`).join(', ') : 'нет'}; продажи за 30 дней: игр ${Object.values(liquidity).filter((l) => l.sales30 != null).length}`);
   ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
-  { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln('не учтено: постоянное соединение аккаунтов со Steam во время фарма и сборщик рынка'); }
+  { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln(`новых соединений ${t.conns || 0} (по ~5 КБ каждое, уже в сумме); не учтено: вход аккаунтов и их постоянная связь со Steam во время фарма`); if (proxyHeal.at) ln(`самолечение прокси: перепроверено ${proxyHeal.tested}, не отвечают ${proxyHeal.bad}, пересажено аккаунтов ${proxyHeal.moved}${proxyHeal.note ? '; ' + proxyHeal.note : ''}`); }
   { const sl = schemesList(); ln(`\n== СПОСОБЫ (цены ${sl.at ? 'от ' + ago(sl.at) : 'ручной замер, не обновлялись'}) ==`); for (const x of sl.list) ln(`  ${x.name}: затраты ${r2(x.cost)} ₽, выход ${r2(x.out)} ₽, ${x.pct == null ? '—' : (x.pct > 0 ? '+' : '') + x.pct + '%'}; ${x.fit}; ${x.time}; ${x.traffic}; ${x.state[0]}`); }
   ln(`\n== КРАФТ ЗНАЧКОВ ==`);
   if (!craftLog.length) ln('не запускался');

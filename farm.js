@@ -25,10 +25,24 @@ function agentFor(proxy) {
   if (!proxy) return undefined;
   return /^socks/i.test(proxy) ? new SocksProxyAgent(proxy) : new HttpsProxyAgent(proxy);
 }
+// Соединения для чтения держим открытыми и используем повторно: каждое новое соединение через прокси — это ещё и обмен ключами (несколько килобайт трафика и секунда-две времени).
+// Запросы с телом (покупка, обмен) всегда идут по свежему соединению: оборванное старое нельзя отличить от отправленного запроса.
+const keepAgents = new Map();
+function keepAgentFor(proxy) {
+  if (!proxy) return undefined;
+  let a = keepAgents.get(proxy);
+  if (!a) {
+    if (keepAgents.size > 4000) { for (const x of keepAgents.values()) { try { x.destroy(); } catch { /* */ } } keepAgents.clear(); }
+    const o = { keepAlive: true, maxSockets: 2, maxFreeSockets: 1, timeout: 20000 };
+    a = /^socks/i.test(proxy) ? new SocksProxyAgent(proxy, o) : new HttpsProxyAgent(proxy, o);
+    keepAgents.set(proxy, a);
+  }
+  return a;
+}
 
 /** Запрос через прокси аккаунта; opts.form — тело POST в виде формы. Возвращает {status, body, location} */
 // учёт трафика через прокси: сколько байт пришло и ушло по видам запросов (прокси оплачиваются по трафику)
-const traffic = { since: Date.now(), total: 0, by: {} };
+const traffic = { since: Date.now(), total: 0, conns: 0, by: {} };
 function trafficKind(url) {
   const u = String(url);
   if (/\/badges/.test(u)) return 'значки';
@@ -55,7 +69,7 @@ async function httpRequest(url, opts = {}) {
   const tries = opts.form ? 1 : Math.max(1, opts.tries || 2);
   for (let i = 0; ; i++) {
     const t0 = Date.now();
-    try { const r = await httpOnce(url, opts); noteNet(opts.proxy, true, Date.now() - t0); return r; }
+    try { const r = await httpOnce(url, opts); if (r.status === 407) { noteNet(opts.proxy, false, 0, 'HTTP 407'); const p = net.byProxy.get(opts.proxy); if (p) p.auth = (p.auth || 0) + 1; } else noteNet(opts.proxy, true, Date.now() - t0); return r; }
     catch (e) {
       noteNet(opts.proxy, false, 0, String(e.message || e));
       if (i >= tries - 1 || !/timeout|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|EAI_AGAIN|unexpected end/i.test(String(e.message || e))) throw e;
@@ -63,18 +77,19 @@ async function httpRequest(url, opts = {}) {
     }
   }
 }
-function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {}, method = '' } = {}) {
+function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {}, method = '', headersOnly = false } = {}) {
   return new Promise((resolve, reject) => {
     const body = form ? new URLSearchParams(form).toString() : null;
     const req = https.request(url, {
       method: method || (form ? 'POST' : 'GET'),
-      agent: agentFor(proxy),
+      agent: form || headersOnly ? agentFor(proxy) : keepAgentFor(proxy),
       // Ответы просим сжатыми: страница значков — сотни килобайт, через медленный прокси несжатая не успевала за 30 с (отсюда «читаю значки: timeout»)
       headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip, deflate',
         ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(body) } : {}), ...headers },
     }, (res) => {
       const enc = String(res.headers['content-encoding'] || '').toLowerCase();
-      if (proxy) { const k = trafficKind(url), t = traffic.by[k] || (traffic.by[k] = { n: 0, bytes: 0 }); t.n++; const add = (n) => { t.bytes += n; traffic.total += n; }; add(600 + (body ? body.length : 0) + cookie.length); res.on('data', (c) => add(c.length)); }
+      // headersOnly: нужны только заголовки ответа (отметка в cookie) — соединение рвём сразу, тело страницы в сотни килобайт не качаем
+      if (headersOnly) { resolve({ status: res.statusCode, body: '', location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }); req.destroy(); return; }
       const noBody = method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;      // у таких ответов тела нет — распаковывать нечего
       const out = noBody ? res : enc === 'gzip' ? res.pipe(zlib.createGunzip()) : enc === 'deflate' ? res.pipe(zlib.createInflate()) : res;
       let data = '';
@@ -86,7 +101,21 @@ function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, 
     req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
     const hard = setTimeout(() => req.destroy(new Error('timeout')), Math.max(timeout * 2, 60000));      // прокси может молча не соединиться — тогда обычный таймаут не сработает
     req.on('close', () => clearTimeout(hard));
-    req.on('socket', (sock) => { if (!sock.listenerCount('error')) sock.on('error', () => {}); });
+    req.on('socket', (sock) => {
+      if (!sock.listenerCount('error')) sock.on('error', () => {});
+      if (!proxy) return;
+      // трафик считаем по самому соединению: сколько байт реально ушло и пришло, вместе с обменом ключами и заголовками
+      const r0 = sock.bytesRead || 0, w0 = sock.bytesWritten || 0, fresh = !req.reusedSocket;
+      let counted = false;
+      const count = () => {
+        if (counted) return; counted = true;
+        const k = trafficKind(url), t = traffic.by[k] || (traffic.by[k] = { n: 0, bytes: 0 });
+        let n = Math.max(0, (sock.bytesRead || 0) - r0) + Math.max(0, (sock.bytesWritten || 0) - w0);
+        if (fresh) { n += 5000; traffic.conns++; }      // новое соединение: запрос к прокси и обмен ключами со Steam идут до этого счётчика — около 5 КБ (оценка)
+        t.n++; t.bytes += n; traffic.total += n;
+      };
+      req.on('close', count);
+    });
     req.on('error', reject);
     if (body) req.write(body);
     req.end();
