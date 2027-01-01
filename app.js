@@ -1085,7 +1085,7 @@ function jobView() {
     eta: run && job.done > 5 ? Math.round((Date.now() - job.startedAt) / job.done * (job.total - job.done) / 60000) : null };
 }
 let VERSION = ''; try { VERSION = JSON.parse(fs.readFileSync(path.join(DIR, 'package.json'), 'utf8')).version; } catch { /* */ }
-const TABS = [['/', 'Схема'], ['/accounts', 'Аккаунты'], ['/collect', 'Сбор'], ['/proxies', 'Прокси'], ['/ops', 'Журнал'], ['/settings', 'Настройки'], ['/more', 'Остальное']];
+const TABS = [['/', 'Деньги'], ['/accounts', 'Аккаунты'], ['/collect', 'Сбор'], ['/proxies', 'Прокси'], ['/ops', 'Журнал'], ['/settings', 'Настройки'], ['/more', 'Остальное']];
 function page(title, tab, body, { live = false } = {}) {
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} — steamfarm</title><style>${CSS}</style></head>
 <body${live ? ' data-live' : ''}><nav><b>steamfarm</b>${updAvailable() ? `<a href="/settings#update" style="color:var(--warn)">обновление ${esc(upd.latest)}</a>` : ''}${TABS.map(([h, t]) => `<a href="${h}"${h === tab ? ' class="on" aria-current="page"' : ''}>${t}</a>`).join('')}</nav>
@@ -1121,7 +1121,13 @@ let schemeData = readJson(SCHEME_FILE, { at: 0, prices: {} });
 const SCHEME_DEFAULTS = { '730-SWAT': 4.2, '730-FBI': 2.7, '730-Balkan': 3.4, '730-Anarchist': 3.4, '730-IDF': 3.4, '753-Sack of Gems': 57, '5612210-Warm Lights': 13.4, '5612210-Snowdrift': 13.4 };
 const SCHEME_FIXED = { cs2bg: 6.3, cheapSet: 11, nukPack: 21 };           // то, что историей продаж пока не меряется
 const SALE_END = Date.UTC(2027, 0, 4, 18, 0);                             // конец зимней распродажи: после него значок не даёт карточку распродажи
-const sPrice = (k) => { const p = schemeData.prices[k]; return p && p.median > 0 ? p.median : SCHEME_DEFAULTS[k]; };
+/** свежая цена радара: самый дешёвый лот предмета в рублях за последние дни, иначе null */
+function radarPrice(hash, appid = 753) {
+  const days = Object.keys((typeof watch === 'undefined' ? { days: {} } : watch).days).sort().slice(-4).reverse();
+  for (const d of days) { const v = watch.days[d][appid + '|' + hash]; if (v && v[0] > 0) return v[0]; }
+  return null;
+}
+const sPrice = (k) => radarPrice(k) || ((schemeData.prices[k] || {}).median > 0 ? schemeData.prices[k].median : SCHEME_DEFAULTS[k]);
 const sNet = (buyer) => buyer / 1.15;                                     // сколько получает продавец с цены покупателя (комиссия площадки ~13%)
 const schemeRun = { running: false, note: '' };
 // идеи, найденные разведкой, но ещё не проверенные на аккаунтах: [дата, название, суть, что проверить]
@@ -1155,29 +1161,28 @@ async function refreshSchemes(why) {
 setInterval(() => { if (!process.env.FARM_FAKE && !schemeRun.running && Date.now() - (schemeData.at || 0) > 24 * 3600e3 && accounts.length) refreshSchemes('раз в сутки'); }, 30 * 60e3).unref();
 /** список способов с расчётом; сортировка — по прибыли на потраченный рубль, сначала те, что уже работают */
 function schemesList() {
-  const t = tiersData(), rub = (x) => (x.wallet && x.wallet.balance > 0 ? toRub(x.wallet.balance, x.wallet.currency) || 0 : 0), okAcc = accounts.filter((x) => x.status === 'ok');
-  const gem = sNet(sPrice('753-Sack of Gems')) / 1000, sale = sNet((sPrice('5612210-Warm Lights') + sPrice('5612210-Snowdrift')) / 2), saleOn = Date.now() < SALE_END;
-  const cs2Cost = ['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'].reduce((n, h) => n + sPrice(h), 0);
-  const count = (lo, hi = Infinity) => { const a = okAcc.filter((x) => rub(x) >= lo && rub(x) < hi); return { n: a.length, sum: a.reduce((n, x) => n + rub(x), 0) }; };
+  const t = tiersData(), okAcc = accounts.filter((x) => x.status === 'ok'), saleOn = Date.now() < SALE_END;
+  const saleNames = ['Snow Pines', 'Snow Glow', 'Winter Retreat', 'Snow Dragon', 'Snowdrift', 'Frosty Fellows', 'Moonlit Cabin', 'Fir Friends', 'Warm Lights', 'Flurry Friends'].map((n) => radarPrice('5612210-' + n)).filter(Boolean);
+  const gem = sNet(sPrice('753-Sack of Gems')) / 1000, sale = sNet(saleNames.length ? saleNames.reduce((a, b) => a + b, 0) / saleNames.length : (SCHEME_DEFAULTS['5612210-Warm Lights'] + SCHEME_DEFAULTS['5612210-Snowdrift']) / 2);
+  const cs2Cost = Math.max(18.8, ['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'].reduce((n, h) => n + sPrice(h), 0));      // 18,8 ₽ — сколько набор стоил нам на деле 01.01
+  // NukGames: 17 карточек с фарма; цена карточки игры — средний минимальный лот её карточек по радару
+  let nukOut = 0, nukKnown = true;
+  for (const [id, g] of Object.entries(NUK)) { const ps = g.cards.map((c) => radarPrice(id + '-' + c)).filter(Boolean); if (!ps.length) { nukKnown = false; continue; } nukOut += g.drops * sNet(ps.reduce((a, b) => a + b, 0) / ps.length); }
+  if (!nukKnown) nukOut = 40;
+  const rubAcc = okAcc.filter((x) => x.wallet && x.wallet.currency === 'RUB' && x.wallet.balance >= NUK_ITEM.price * 1.02);
+  const nukHave = new Set(tests.filter((x) => x.subid === NUK_ITEM.subid).flatMap((x) => x.logins || []));
   const mk = (o) => ({ ...o, profit: o.out - o.cost, pct: o.cost ? Math.round((o.out / o.cost - 1) * 100) : null });
   const list = [
-    mk({ id: 'cs2', name: 'Значок CS2', how: 'Купить на площадке 5 карточек CS2 → скрафтить значок → получить карточку распродажи и 200 самоцветов (фон и смайлик).', cost: cs2Cost, out: (saleOn ? sale : 0) + 200 * gem,
-      fit: `${nf(t.ready)} акк. с открытой площадкой, ${nf(t.readyCrafts)} значков (всего от ${SET_RUB} ₽ — ${nf(t.all)} акк.)`, time: 'минуты на аккаунт', traffic: '≈0,5 МБ на аккаунт', state: saleOn ? ['работает', 'ok'] : ['распродажа кончилась — только самоцветы', 'warn'],
-      note: saleOn ? 'Выпавшее нельзя передать 7 дней. До 5 значков на аккаунт. Проверено на 20 аккаунтах 01.01: набор вышел в 17–19,4 ₽.' : 'Без карточки распродажи выходит в минус.', action: '#craft' }),
-    mk({ id: 'nuk', name: 'Набор NukGames + фарм', how: 'Купить набор за 21 ₽ в магазине → 2 часа набора и ~12 часов фарма → 17 карточек → обменяться половинками с другим своим аккаунтом → 2 значка.', cost: SCHEME_FIXED.nukPack, out: 2 * ((saleOn ? sale : 0) + 20 * gem),
-      fit: `${nf(count(SCHEME_FIXED.nukPack).n)} акк. от 21 ₽; площадка не нужна`, time: '≈14 часов на аккаунт', traffic: '≈3 МБ на аккаунт', state: ['покупка и фарм работают, обмен половинками — нет', 'warn'],
-      note: 'Карточки с фарма можно передавать сразу. До конца распродажи на все аккаунты не успеть.', action: '/tests' }),
-    mk({ id: 'cheap', name: 'Дешёвый набор из 5 карточек', how: 'То же, что значок CS2, но с самым дешёвым набором: карточка распродажи и 20 самоцветов.', cost: SCHEME_FIXED.cheapSet, out: (saleOn ? sale : 0) + 20 * gem,
-      fit: `${nf(count(CHEAP_RUB, SET_RUB).n)} акк. с балансом ${CHEAP_RUB}–${SET_RUB} ₽ (${nf(count(CHEAP_RUB, SET_RUB).sum)} ₽)`, time: 'минуты на аккаунт', traffic: '≈0,5 МБ на аккаунт', state: ['не проверено', 'warn'],
-      note: 'Какой набор самый дешёвый и сколько его на площадке — ещё не посчитано; цена 11 ₽ — оценка.', action: '' }),
-    mk({ id: 'gems', name: 'Самоцветы из фона CS2', how: 'Купить фон или смайлик CS2 → сразу перевести в 100 самоцветов. Для остатков и аккаунтов, которым не хватает на набор.', cost: SCHEME_FIXED.cs2bg, out: 100 * gem,
-      fit: `${nf(count(SCHEME_FIXED.cs2bg, SET_RUB).n)} акк. с балансом ${SCHEME_FIXED.cs2bg}–${SET_RUB} ₽ (${nf(count(SCHEME_FIXED.cs2bg, SET_RUB).sum)} ₽) и остатки после значков`, time: 'минуты на аккаунт', traffic: '≈0,3 МБ на аккаунт', state: ['перевод работает, покупка фона отдельно не проверена', 'warn'],
-      note: 'Не привязано к распродаже: можно делать в любое время.', action: '' }),
-    mk({ id: 'free', name: 'Бесплатные раздачи с карточками', how: 'Добавить бесплатную лицензию на все аккаунты → выбить 1–2 карточки без затрат.', cost: 0, out: 0,
-      fit: `${nf(okAcc.length)} акк.`, time: '—', traffic: '—', state: ['сейчас раздач нет', ''], note: 'Последняя — World of Warships, закрылась 25 декабря. Проба на одном аккаунте в программе есть, массовой команды пока нет.', action: '' }),
+    mk({ id: 'nuk', name: 'Набор NukGames → фарм → продажа карточек', how: 'Купить набор из 4 игр за 21 ₽ → 2 часа прогрева и около 12 часов фарма → 17 карточек → продать на площадке. Карточки с фарма продаются и передаются сразу.', cost: NUK_ITEM.price, out: nukOut,
+      fit: `${nf(rubAcc.filter((x) => !nukHave.has(x.login)).length)} рублёвых акк. с балансом от 21 ₽; уже куплен на ${nf(nukHave.size)}`, time: '≈14 часов на аккаунт, аккаунты идут параллельно', traffic: '≈3 МБ на аккаунт', state: ['покупка и фарм работают; продажа ещё не проверена', 'warn'],
+      note: 'Выход — по сегодняшним ценам радара; по истории цены этих карточек год почти не менялись. Продавать не больше 20–30 штук каждой карточки в день. Скидка 90 % на набор, вероятно, до конца распродажи.', action: '#nuk' }),
+    mk({ id: 'cs2', name: 'Значок CS2', how: 'Купить на площадке 5 карточек CS2 → скрафтить значок → карточка распродажи, фон и смайлик (их — в 200 самоцветов).', cost: cs2Cost, out: (saleOn ? sale : 0) + 200 * gem,
+      fit: `${nf(t.ready)} акк. с открытой площадкой, ${nf(t.readyCrafts)} значков; сейчас работает только на рублёвых кошельках`, time: 'минуты на аккаунт', traffic: '≈0,1 МБ на аккаунт', state: saleOn ? ['работает', 'ok'] : ['распродажа кончилась — в минус', 'bad'],
+      note: saleOn ? 'Почти в ноль: смысл — достать деньги с аккаунта, а не заработать. Выпавшее нельзя передать и продать 7 дней. До 5 значков на аккаунт.' : 'Без карточки распродажи выходит в минус: ждём следующую распродажу.', action: '#craft' }),
+    mk({ id: 'free', name: 'Бесплатные раздачи', how: 'Взять бесплатную лицензию на всех аккаунтах, при необходимости «зайти в игру» и забрать предмет или карточку.', cost: 0, out: 0,
+      fit: `${nf(okAcc.length)} акк.`, time: 'минуты на аккаунт', traffic: '≈0,05 МБ на аккаунт', state: ['сейчас раздач нет — ждём разведку', ''], note: 'Массовая команда готова. Последняя подходящая раздача — World of Warships, закрылась 25 декабря.', action: '#claim' }),
   ];
-  const rank = (s) => (s.state[1] === 'ok' ? 0 : s.state[1] === 'warn' ? 1 : 2);
-  return { list: list.sort((a, b) => rank(a) - rank(b) || (b.pct ?? -999) - (a.pct ?? -999)), at: schemeData.at, saleOn, gem, sale };
+  return { list, at: watch.at, saleOn, gem, sale, nukOut, nukKnown, rubAcc: rubAcc.length, nukHave: nukHave.size };
 }
 // ---------- радар цен: ежедневный снимок цен и продаж по нашим предметам и по всем играм, чьи карточки программа знает ----------
 // Запросы идут из-под своих рублёвых аккаунтов через их прокси (адрес priceoverview, ответ — сотни байт), до 150 на аккаунт: домашний адрес не трогается.
@@ -1189,18 +1194,26 @@ const watchRun = { running: false, done: 0, total: 0, ok: 0, note: '' };
 const WATCH_CORE = [[753, '753-Sack of Gems', 'Мешок самоцветов'], [440, 'Mann Co. Supply Crate Key', 'Ключ TF2'], [440, 'Tour of Duty Ticket', 'Билет TF2'],
   ...['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'].map((h) => [753, h, 'Карточка CS2']), [753, '730-B', 'Фон CS2'], [753, '730-Guarded', 'Фон CS2'],
   ...['Snow Pines', 'Snow Glow', 'Winter Retreat', 'Snow Dragon', 'Snowdrift', 'Frosty Fellows', 'Moonlit Cabin', 'Fir Friends', 'Warm Lights', 'Flurry Friends'].map((n) => [753, '5612210-' + n, 'Карточка зимней распродажи'])];
-const WATCH_FULL = new Set([438480, 539720, 562360, 636150]);      // игры набора NukGames: следим за каждой карточкой
+// Набор NukGames: карточки каждой игры (названия сняты с площадки 01.01.2027) и сколько карточек игра отдаёт при фарме (половина набора, с округлением вверх).
+const NUK = {
+  438480: { drops: 3, cards: ['The Evil Rabbit', "Rock 'N' Roll Altar", 'The Cowboy', 'The DJ', 'The Popstar'] },
+  539720: { drops: 5, cards: ['Turbo Blade', 'El Naranjo', 'The Taurus', 'Night Rider', 'Neo Storm', 'Furia', 'Black Knight', 'Speed Demon', 'X-1984', 'Green Devil'] },
+  562360: { drops: 5, cards: ['Mikoyevich', 'Polikarnovich', 'VDK-697 (Trading Card)', 'Sukhonev', 'Yakolovski', 'Grigoseyev', 'Tupoleyev', 'Stenovich', 'Mikochkin'] },
+  636150: { drops: 4, cards: ['The shooter ship', 'The ramming ship', "The huntress's car", 'The tank ship', 'The asteroids', 'The huntress', 'The cop ship', 'The follower ship'] },
+};
+const NUK_ITEM = { kind: 'sub', subid: 96994, name: 'NukGames Pack', price: 21, cur: 'RUB', disc: 90, appids: [636150, 562360, 539720, 438480], games: 4, rev: 0, profit: 0 };
+const WATCH_FULL = new Set(Object.keys(NUK).map(Number));      // игры набора NukGames: следим за каждой карточкой
 // Большие распродажи: перед ними и в первые дни дешёвые карточки скупают под значки, а скины и ключи дешевеют — люди продают их ради денег на игры.
 // Даты 2027 Valve ещё не объявляла: это окна по образцу 2026 года.
 const SALES = [['Зимняя', Date.UTC(2026, 11, 17), Date.UTC(2027, 0, 4, 18)], ['Весенняя (оценка)', Date.UTC(2027, 2, 18), Date.UTC(2027, 2, 25)], ['Летняя (оценка)', Date.UTC(2027, 5, 24), Date.UTC(2027, 6, 8)], ['Осенняя (оценка)', Date.UTC(2027, 8, 30), Date.UTC(2027, 9, 7)], ['Зимняя (оценка)', Date.UTC(2027, 11, 16), Date.UTC(2028, 0, 3)]];
 function watchItems(all = false) {
   const out = WATCH_CORE.filter((x) => !(x[1].startsWith('5612210-') && Date.now() > SALE_END + 35 * 864e5)).map(([appid, hash, label]) => ({ key: appid + '|' + hash, appid, hash, label, game: 0 }));
-  // Остальные игры (их больше 14 тысяч) — по одной карточке и по кругу: треть списка в день, полный обход за три дня. Этого хватает, чтобы заметить скачок цены в разы.
-  const turn = all ? -1 : Math.floor(Date.now() / 864e5) % 3;
+  for (const [id, g] of Object.entries(NUK)) for (const c of g.cards) out.push({ key: '753|' + id + '-' + c, appid: 753, hash: id + '-' + c, label: 'Карточка NukGames, игра ' + id, game: Number(id) });
+  // Остальные игры (их больше 14 тысяч) — по одной карточке в день: запрос стакана весит около 2 КБ, весь обход — около 25 МБ.
   for (const [id, names] of Object.entries(cardNames)) {
-    const n = Number(id), list = (names || []).filter((h) => h && !/\(Foil\)/i.test(h) && !/^\d+-:/.test(h));
-    if (WATCH_FULL.has(n)) { for (const h of list) out.push({ key: '753|' + h, appid: 753, hash: h, label: 'Карточка игры ' + id, game: n }); continue; }
-    if (list.length && (turn < 0 || n % 3 === turn)) out.push({ key: '753|' + list[0], appid: 753, hash: list[0], label: 'Карточка игры ' + id, game: n });
+    const n = Number(id); if (WATCH_FULL.has(n)) continue;
+    const list = (names || []).filter((h) => h && !/\(Foil\)/i.test(h) && !/^\d+-:/.test(h));
+    if (list.length) out.push({ key: '753|' + list[0], appid: 753, hash: list[0], label: 'Карточка игры ' + id, game: n });
   }
   return out;
 }
@@ -1213,7 +1226,7 @@ function runWatch(why) {
     // берём рублёвые аккаунты с живой сохранённой веб-сессией (вход не нужен), при нехватке — входим ещё на несколько. На аккаунт до 150 запросов по одному соединению.
     const queue = items.filter((it) => !rec[it.key]); watchRun.done = items.length - queue.length; watchRun.ok = watchRun.done;
     const isRub = (a) => a.wallet && a.wallet.currency === 'RUB', busyNow = () => (job && !job.finishedAt ? new Set(job.active.keys()) : new Set());
-    const need = Math.max(4, Math.min(40, Math.ceil(queue.length / 150)));
+    const need = Math.max(4, Math.min(40, Math.ceil(queue.length / 400)));
     let scouts = accounts.filter((a) => a.status === 'ok' && isRub(a) && !isBadProxy(a.proxyBase || a.proxy) && !busyNow().has(a.login) && farm.savedWeb(a, 20)).sort(() => Math.random() - 0.5).slice(0, need);
     if (scouts.length < need && queue.length) {
       const more = accounts.filter((a) => a.status === 'ok' && isRub(a) && a.shared_secret && !a.limited && !isBadProxy(a.proxyBase || a.proxy) && !busyNow().has(a.login) && !scouts.includes(a) && a.market && a.market.known && a.market.allowed).sort(() => Math.random() - 0.5).slice(0, need - scouts.length);
@@ -1241,7 +1254,7 @@ function runWatch(why) {
     };
     const worker = async (acc) => {
       let strikes = 0;
-      for (let k = 0; k < 150 && queue.length && !stop && strikes < 3; k++) {
+      for (let k = 0; k < 400 && queue.length && !stop && strikes < 3; k++) {
         const it = queue.shift(); let res = 'bad';
         try { res = await one(it, acc); } catch (e) { res = 'bad'; }
         if (res === 'ok') { strikes = 0; watchRun.done++; }
@@ -1298,34 +1311,42 @@ function schemesBlock() {
   const s = schemesList();
   const rows = s.list.map((x, i) => `<tr><td><b>${i + 1}. ${esc(x.name)}</b><div class="mut" style="max-width:56ch;white-space:normal">${esc(x.how)}</div><div class="mut" style="max-width:56ch;white-space:normal;font-size:12px;margin-top:4px">${esc(x.note)}</div></td>
 <td class="num">${x.cost ? nf(x.cost, 1) + ' ₽' : '0'}</td><td class="num">${x.out ? nf(x.out, 1) + ' ₽' : '—'}</td><td class="num ${x.pct == null ? '' : x.pct > 0 ? 'ok' : 'bad'}">${x.pct == null ? '—' : (x.pct > 0 ? '+' : '') + x.pct + '%'}</td>
-<td style="white-space:normal;max-width:30ch">${esc(x.fit)}</td><td style="white-space:normal">${esc(x.time)}<div class="mut">${esc(x.traffic)}</div></td><td style="white-space:normal">${badge(esc(x.state[0]), x.state[1])}${x.action ? `<div style="margin-top:6px"><a href="${x.action}">Перейти</a></div>` : ''}</td></tr>`).join('');
-  return `<div class="panel"><div class="head"><h3 style="margin:0">Способы потратить кошелёк с выгодой</h3><form style="margin:0" onsubmit="post('/api/schemes/refresh',{},{stay:true});return false"><button${schemeRun.running ? ' disabled' : ''}>Обновить цены</button></form></div>
-<p class="sub" style="margin:8px 0 12px">«Затраты» и «выход» — на один значок или один набор, в рублях. Выход считается по цене продажи после комиссии площадки: карточка распродажи ${nf(s.sale, 1)} ₽, тысяча самоцветов ${nf(s.gem * 1000, 1)} ₽. ${s.at ? 'Цены обновлены ' + ago(s.at) + '.' : 'Цены — ручной замер 31 декабря – 1 января, ещё не обновлялись.'}${schemeRun.note ? ' Последняя ошибка: ' + esc(schemeRun.note) + '.' : ''} Трафик — оценка.</p>
-<div class="wrap"><table><thead><tr><th>Способ</th><th class="num">Затраты</th><th class="num">Выход</th><th class="num">Прибыль</th><th>Кому подходит</th><th>Время и трафик</th><th>Состояние</th></tr></thead><tbody>${rows}</tbody></table></div>
-<h3 style="margin:16px 0 8px">Идеи на проверке</h3><div class="wrap"><table><thead><tr><th>Идея</th><th>Суть</th><th>Что проверить</th></tr></thead><tbody>${SCHEME_IDEAS.map(([d, n, t, c]) => `<tr><td style="white-space:normal"><b>${esc(n)}</b><div class="mut">${esc(d)}</div></td><td style="white-space:normal;max-width:48ch">${esc(t)}</td><td style="white-space:normal;max-width:44ch">${esc(c)}</td></tr>`).join('')}</tbody></table></div></div>`;
+<td style="white-space:normal;max-width:30ch">${esc(x.fit)}</td><td style="white-space:normal">${esc(x.time)}<div class="mut">${esc(x.traffic)}</div></td><td style="white-space:normal">${badge(esc(x.state[0]), x.state[1])}${x.action ? `<div style="margin-top:6px"><a href="${x.action}">Запустить</a></div>` : ''}</td></tr>`).join('');
+  return `<div class="panel"><h3 style="margin:0">Схемы</h3>
+<p class="sub" style="margin:8px 0 12px">«Затраты» и «выход» — на один аккаунт или один значок, в рублях. Выход — цена самого дешёвого лота минус комиссия площадки (в рублях она 13 % с любой цены). Цены берутся из радара${s.at ? ', снимок ' + ago(s.at) : ''}: карточка распродажи ${nf(s.sale, 1)} ₽ продавцу, тысяча самоцветов ${nf(s.gem * 1000, 1)} ₽.</p>
+<div class="wrap"><table><thead><tr><th>Схема</th><th class="num">Затраты</th><th class="num">Выход</th><th class="num">Прибыль</th><th>Кому подходит</th><th>Время и трафик</th><th>Состояние</th></tr></thead><tbody>${rows}</tbody></table></div>
+<details style="margin-top:12px"><summary>Идеи, которые проверяли (${SCHEME_IDEAS.length})</summary><div class="wrap"><table><thead><tr><th>Идея</th><th>Суть</th><th>Итог проверки</th></tr></thead><tbody>${SCHEME_IDEAS.map(([d, n, t, c]) => `<tr><td style="white-space:normal"><b>${esc(n)}</b><div class="mut">${esc(d)}</div></td><td style="white-space:normal;max-width:48ch">${esc(t)}</td><td style="white-space:normal;max-width:44ch">${esc(c)}</td></tr>`).join('')}</tbody></table></div></details></div>`;
 }
 
 function pageScheme() {
-  const t = tiersData(), c = craftTotals(), mb = (n) => (n / 1048576).toFixed(1), nt = farm.net, all = nt.ok + nt.fail, ms = nt.ms.slice().sort((a, b) => a - b);
-  const step = (n, title, state, body) => `<div class="panel"><div class="head"><h3 style="margin:0">${n}. ${title}</h3><span>${state}</span></div>${body}</div>`;
-  const tierRows = t.rows.map((r) => `<tr><td>${r.name}</td><td class="mut">${r.what}</td><td class="num">${nf(r.n)}</td><td class="num">${nf(r.sum)} ₽</td><td>${r.lo >= 5 ? `${badge('открыта ' + nf(r.open), r.open ? 'ok' : '')}${r.closed ? badge('закрыта ' + nf(r.closed), 'bad') : ''}${r.unknown ? badge('не проверено ' + nf(r.unknown), 'warn') : ''}` : '<span class="mut">—</span>'}</td></tr>`).join('');
-  const last = craftLog.slice(-8).reverse().map((r) => `<tr><td>${new Date(r.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</td><td><a href="/account?login=${encodeURIComponent(r.login)}">${esc(r.login)}</a></td><td>${r.crafted ? badge('скрафчен', 'ok') : badge(r.error ? 'ошибка' : 'идёт', r.error ? 'bad' : 'warn')}</td><td class="num">${r.spent != null ? nf(r.spent, 2) + ' ₽' : '—'}</td><td>${esc((r.got || r.drops || []).join(', ') || (r.error || '').slice(0, 90) || '—')}</td></tr>`).join('');
-  const unknown17 = t.rows.filter((r) => r.lo >= CHEAP_RUB).reduce((n, r) => n + r.unknown, 0);
-  const body = `<h1>Схема: кошельки → значки → сбор</h1>
-<p class="sub">На кошельках ${nf(t.total)} ₽. Пока идёт зимняя распродажа (до 4 января, 21:00 МСК), каждый скрафченный значок даёт карточку распродажи. Выпавшее нельзя передать 7 дней после покупки карточек — сбор с 7 января.</p>
-<div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(t.all), `аккаунтов с балансом от ${SET_RUB} ₽`)}${card(nf(t.ready), 'из них готовы: площадка открыта', t.ready ? 'ok' : '')}${card(nf(t.readyCrafts), 'значков можно скрафтить сейчас', t.readyCrafts ? 'ok' : '')}${card(nf(c.crafts), `значков скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}</div>
+  const t = tiersData(), c = craftTotals(), sl = schemesList(), mb = (n) => (n / 1048576).toFixed(1), nt = farm.net, all = nt.ok + nt.fail, ms = nt.ms.slice().sort((a, b) => a - b);
+  const run = (id, title, state, body) => `<a id="${id}"></a><div class="panel"><div class="head"><h3 style="margin:0">${title}</h3><span>${state}</span></div>${body}</div>`;
+  const tierRows = t.rows.map((r) => `<tr><td>${r.name}</td><td class="num">${nf(r.n)}</td><td class="num">${nf(r.sum)} ₽</td><td>${r.lo >= 5 ? `${badge('открыта ' + nf(r.open), r.open ? 'ok' : '')}${r.closed ? badge('закрыта ' + nf(r.closed), 'bad') : ''}${r.unknown ? badge('не проверено ' + nf(r.unknown), 'warn') : ''}` : '<span class="mut">—</span>'}</td></tr>`).join('');
+  const last = craftLog.slice(-6).reverse().map((r) => `<tr><td>${new Date(r.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</td><td><a href="/account?login=${encodeURIComponent(r.login)}">${esc(r.login)}</a></td><td>${r.crafted ? badge('скрафчен', 'ok') : badge(r.error ? 'ошибка' : 'идёт', r.error ? 'bad' : 'warn')}</td><td class="num">${r.spent != null ? nf(r.spent, 2) + ' ₽' : '—'}</td><td>${esc((r.got || r.drops || []).filter((x) => x && x.trim() && !/Slot Level/i.test(x)).join(', ') || (r.error || '').slice(0, 90) || '—')}</td></tr>`).join('');
+  const unknown = t.rows.filter((r) => r.lo >= CHEAP_RUB).reduce((n, r) => n + r.unknown, 0);
+  const nukItem = Buffer.from(JSON.stringify(NUK_ITEM)).toString('base64');
+  const nukTests = tests.filter((x) => x.subid === NUK_ITEM.subid), nukDropped = nukTests.reduce((n, x) => n + Object.values(x.results || {}).reduce((m, r) => m + (r.dropped || 0), 0), 0);
+  const cl = claimSummary(), clRows = Object.entries(cl).slice(-4).map(([k, b]) => `<tr><td>${esc(k)}</td><td class="num">${nf(b.n)}</td><td class="num">${nf(b.lic)}</td><td class="num">${nf(b.withItems)}</td><td style="white-space:normal">${esc(Object.entries(b.items).slice(0, 4).map(([i, n]) => i + ' ×' + n).join(', ') || '—')}</td></tr>`).join('');
+  const key = radarPrice('Mann Co. Supply Crate Key', 440);
+  const body = `<h1>Деньги</h1>
+<p class="sub">На кошельках ${nf(t.total)} ₽. Задача — превращать их в товар, который можно собрать на один аккаунт и продать: карточки, самоцветы, ключи TF2.</p>
+<div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(sl.rubAcc), 'рублёвых аккаунтов с балансом от 21 ₽')}${card(nf(sl.nukHave), `аккаунтов с набором NukGames · выбито карточек ${nf(nukDropped)}`, sl.nukHave ? 'ok' : '')}${card(nf(c.crafts), `значков CS2 скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}${card(key ? nf(key, 2) + ' ₽' : '—', 'ключ TF2 на площадке — в нём выводим')}</div>
 ${schemesBlock()}
-${watchBlock()}
-<div class="panel"><h3>Деньги по ступеням</h3><div class="wrap"><table><thead><tr><th>Баланс</th><th>Что можно</th><th class="num">Аккаунтов</th><th class="num">Сумма</th><th>Площадка</th></tr></thead><tbody>${tierRows}</tbody></table></div></div>
-${step(1, 'Проверить площадку', unknown17 ? badge('не проверено ' + nf(unknown17), 'warn') : badge('проверено', 'ok'), `<p class="sub">Вход на аккаунт и один лёгкий запрос к Steam. Идёт медленно, по одному аккаунту на прокси, чтобы Steam не резал запросы.</p>
-<form class="form" onsubmit="post('/api/marketcheck',{minRub:+this.minRub.value,limit:+this.limit.value,conc:+this.conc.value});return false">${field('Баланс от, ₽', `<input name="minRub" type="number" min="1" value="${CHEAP_RUB}">`)}${field('Сколько аккаунтов', '<input name="limit" type="number" min="0" value="0">')}${field('Одновременно', '<input name="conc" type="number" min="1" max="300" value="60">')}${jobBtn('Проверить', 'pri')}<span class="hint">0 — все, у кого площадка ещё не проверена</span></form>`)}
-<a id="craft"></a>${step(2, 'Скрафтить значки CS2', t.ready ? badge('готово аккаунтов: ' + nf(t.ready), 'ok') : badge('сначала шаг 1', 'warn'), `<p class="sub">Покупает недостающие из 5 карточек CS2 заявками не дороже потолка, крафтит значок. ${Object.entries(t.byCur).map(([cur, v]) => `${cur}: ${nf(v.n)} акк., ${nf(v.crafts)} значков`).join(' · ') || 'Готовых аккаунтов пока нет.'} Работает только валюта кошелька из настроек (${esc(CFG.walletCurrency || 'RUB')}).</p>
-<form class="form" onsubmit="return ask('Запустить крафт? Это ТРАТИТ ДЕНЬГИ: до '+(this.count.value*this.maxRub.value)+' ₽ с кошельков.',()=>post('/api/craft',{appid:730,count:+this.count.value,maxRub:+this.maxRub.value,capRub:+this.capRub.value,grind:false}))">${field('Аккаунтов', '<input name="count" type="number" min="1" value="1">')}${field('Лимит на аккаунт, ₽', '<input name="maxRub" type="number" min="1" value="30">')}${field('Потолок за карточку, ₽', '<input name="capRub" type="number" min="1" step="0.5" value="6">')}${jobBtn('Скрафтить', 'dng', !t.ready, 'Нет аккаунтов с открытой площадкой')}</form>
+${run('nuk', 'Запуск: NukGames', badge(`одновременно фармит ${nf(CFG.farmConcurrency)} акк.`, ''), `<p class="sub">Покупает набор на рублёвых аккаунтах с балансом от 21 ₽ и фармит карточки. Карточки остаются на аккаунтах. Сколько аккаунтов фармит одновременно — в <a href="/settings">настройках</a> («Фарм и тесты: аккаунтов одновременно»).</p>
+<div class="form"><form style="margin:0" class="form" onsubmit="return ask('Купить NukGames на '+this.count.value+' аккаунтах? Это ТРАТИТ ДЕНЬГИ: '+(this.count.value*21)+' ₽ с кошельков.',()=>post('/api/test',{item:'${nukItem}',count:+this.count.value,sell:'keep'}))">${field('Новых аккаунтов', '<input name="count" type="number" min="1" value="1">')}${jobBtn('Купить и фармить', 'dng', !sl.rubAcc, 'Нет рублёвых аккаунтов с балансом от 21 ₽')}</form>
+<form style="margin:0" onsubmit="post('/api/test',{item:'${nukItem}',count:0,sell:'keep',resume:true});return false">${jobBtn('Дофармить уже купленные', 'pri', !sl.nukHave, 'Набор ещё нигде не куплен')}</form></div>`)}
+${run('craft', 'Запуск: значок CS2', t.ready ? badge('готово аккаунтов: ' + nf(t.ready), 'ok') : badge('сначала проверь площадку', 'warn'), `<p class="sub">Покупает недостающие из 5 карточек CS2 заявками не дороже потолка и крафтит значок. ${Object.entries(t.byCur).map(([cur, v]) => `${cur}: ${nf(v.n)} акк., ${nf(v.crafts)} значков`).join(' · ') || 'Готовых аккаунтов пока нет.'} Работает только валюта кошелька из настроек (${esc(CFG.walletCurrency || 'RUB')}).</p>
+<form class="form" onsubmit="return ask('Запустить крафт? Это ТРАТИТ ДЕНЬГИ: до '+(this.count.value*this.maxRub.value)+' ₽ с кошельков.',()=>post('/api/craft',{appid:730,count:+this.count.value,maxRub:+this.maxRub.value,capRub:+this.capRub.value,grind:this.grind.checked}))">${field('Аккаунтов', '<input name="count" type="number" min="1" value="1">')}${field('Лимит на аккаунт, ₽', '<input name="maxRub" type="number" min="1" value="20">')}${field('Потолок за карточку, ₽', '<input name="capRub" type="number" min="1" step="0.5" value="6">')}<label class="field"><span>Фон и смайлик</span><span><input name="grind" type="checkbox" checked> сразу в самоцветы</span></label>${jobBtn('Скрафтить', 'dng', !t.ready, 'Нет аккаунтов с открытой площадкой')}</form>
 ${last ? `<div class="wrap" style="margin-top:12px"><table><thead><tr><th>Когда</th><th>Аккаунт</th><th>Итог</th><th class="num">Потрачено</th><th>Выпало или ошибка</th></tr></thead><tbody>${last}</tbody></table></div>` : ''}`)}
-${step(3, 'Остатки — в самоцветы', badge('перевод проверен', 'ok'), '<p class="sub" style="margin:0">Фон или смайлик CS2 переводится в 100 самоцветов (проверено 01.01: 200 самоцветов с одного значка, передать можно через 7 дней). Самоцветы складываются в одну стопку, их удобно собирать обменом и продавать мешками по 1000. Массового запуска пока нет.</p>')}
-${step(4, 'Собрать на принимающие аккаунты', badge('с 7 января', ''), `<p class="sub" style="margin:0">Карточки распродажи живут до 4 февраля. <a href="/collect">Страница сбора</a></p>`)}
-<div class="panel"><div class="head"><h3 style="margin:0">Сеть</h3><a href="/proxies">Прокси и трафик</a></div><p class="sub" style="margin:8px 0 0">Прокси ${nf(proxies.length)} · запросов с запуска ${nf(all)}, оборвалось ${all ? Math.round(nt.fail / all * 100) : 0}% · середина ответа ${ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—'} · трафик ${mb(farm.traffic.total)} МБ</p></div>`;
-  return page('Схема', '/', body, { live: true });
+${run('claim', 'Запуск: забрать бесплатное', badge('денег не тратит', 'ok'), `<p class="sub">Берёт бесплатные лицензии на аккаунтах и, если нужно, «заходит в игру» без клиента: так выдаются подарки за вход и предметы за наигранное время. Номера игр — через запятую.</p>
+<form class="form" onsubmit="post('/api/claim',{licenses:this.lic.value.split(',').map(Number).filter(Boolean),play:+this.play.value||0,minutes:+this.minutes.value||0,gc:this.gc.checked,consume:this.consume.checked,limit:+this.limit.value||0,name:this.nm.value});return false">${field('Название', '<input name="nm" placeholder="например, раздача X">')}${field('Лицензии (номера игр)', '<input name="lic" placeholder="440">')}${field('Зайти в игру №', '<input name="play" type="number" min="0" placeholder="0 — не заходить">')}${field('Минут в игре', '<input name="minutes" type="number" min="0" value="2">')}<label class="field"><span>Подарок за вход</span><span><input name="gc" type="checkbox"> поздороваться с сервером предметов</span></label><label class="field"><span>Предметы за время</span><span><input name="consume" type="checkbox"> забрать через инвентарь Steam</span></label>${field('Аккаунтов', '<input name="limit" type="number" min="0" value="1">')}${jobBtn('Забрать', 'pri')}<span class="hint">сначала на одном аккаунте; 0 — на всех</span></form>
+${clRows ? `<div class="wrap" style="margin-top:12px"><table><thead><tr><th>Запуск</th><th class="num">Аккаунтов</th><th class="num">Лицензия</th><th class="num">С предметами</th><th>Предметы</th></tr></thead><tbody>${clRows}</tbody></table></div>` : ''}`)}
+${watchBlock()}
+${run('accounts', 'Аккаунты и площадка', unknown ? badge('площадка не проверена у ' + nf(unknown), 'warn') : badge('площадка проверена', 'ok'), `<div class="wrap"><table><thead><tr><th>Баланс</th><th class="num">Аккаунтов</th><th class="num">Сумма</th><th>Площадка</th></tr></thead><tbody>${tierRows}</tbody></table></div>
+<form class="form" style="margin-top:12px" onsubmit="post('/api/marketcheck',{minRub:+this.minRub.value,limit:+this.limit.value,conc:+this.conc.value});return false">${field('Проверить площадку: баланс от, ₽', `<input name="minRub" type="number" min="1" value="${CHEAP_RUB}">`)}${field('Сколько аккаунтов', '<input name="limit" type="number" min="0" value="0">')}${field('Одновременно', '<input name="conc" type="number" min="1" max="300" value="60">')}${jobBtn('Проверить', 'pri')}<span class="hint">0 — все, у кого площадка ещё не проверена</span></form>`)}
+<div class="panel"><div class="head"><h3 style="margin:0">Сбор и вывод</h3><a href="/collect">Страница сбора</a></div><p class="sub" style="margin:8px 0 0">Значки CS2: выпавшее можно собирать и продавать с 7–8 января, карточки распродажи живут до 4 февраля. Карточки NukGames продаются сразу. Выводим через ключи TF2${key ? ` (сейчас ${nf(key, 2)} ₽ за ключ)` : ''}.</p></div>
+<div class="panel"><div class="head"><h3 style="margin:0">Сеть</h3><a href="/proxies">Прокси и трафик</a></div><p class="sub" style="margin:8px 0 0">Прокси ${nf(proxies.length)} · запросов с запуска ${nf(all)}, оборвалось ${all ? Math.round(nt.fail / all * 100) : 0}% · середина ответа ${ms.length ? nf(ms[ms.length >> 1]) + ' мс' : '—'} · трафик по проводу ${mb(farm.wireTotal())} МБ</p></div>`;
+  return page('Деньги', '/', body, { live: true });
 }
 function pageProxies() {
   const mb = (n) => (n / 1048576).toFixed(1), nt = farm.net, all = nt.ok + nt.fail, ms = nt.ms.slice().sort((a, b) => a - b), tr = farm.traffic;
@@ -2925,7 +2946,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/update') out = await applyUpdate();
       else if (u.pathname === '/api/test') {
         let item = null; try { item = JSON.parse(Buffer.from(String(body.item || ''), 'base64').toString('utf8')); } catch { /* */ }
-        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, Array.isArray(body.also) ? body.also.map(String) : [], Array.isArray(body.fast) ? body.fast.map(String) : []) : { error: 'Не понял, что тестировать' };
+        const resumeList = body.resume && item ? [...new Set(tests.filter((x) => x.subid === item.subid).flatMap((x) => x.logins || []))] : null;      // «дофармить купленные»: все аккаунты прошлых запусков этого набора
+        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, resumeList || (Array.isArray(body.also) ? body.also.map(String) : []), Array.isArray(body.fast) ? body.fast.map(String) : []) : { error: 'Не понял, что тестировать' };
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
