@@ -2231,7 +2231,7 @@ function claimSummary() {
 }
 /** наборы из базы со свежими ценами радара: что даст каждый набор, если карточки сдать ботам или продать; сколько аккаунтов уже владеют играми */
 function packsPlan() {
-  const d = marketData(), packs = ((d && d.deals && d.deals.packs) || []).filter((p) => p.appids && p.price > 0);
+  const d = marketData().d, packs = ((d && d.deals && d.deals.packs) || []).filter((p) => p.appids && p.price > 0);
   const known = accounts.filter((a) => a.status === 'ok' && a.apps);
   return { accountsKnown: known.length, packs: packs.map((p) => {
     const games = (p.appids || []).map(Number).filter((id) => cardNames[id] && cardNames[id].length).map((id) => {
