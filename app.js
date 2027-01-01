@@ -767,6 +767,7 @@ async function testWorker(t, acc, me) {
     for (let i = 0; i < 10 && !s.user.wallet; i++) await farm.sleep(500);             // баланс приходит чуть позже входа
     const bal = () => (s.user.wallet ? s.user.wallet.balance : null);
     res.balStart = bal(); noteBalance(acc, res.balStart);
+    const justBought = new Set();
     if (t.kind === 'sub' && (t.also || []).includes(acc.login)) { res.owned = true; res.note = 'набор куплен раньше — только фарм'; }   // этим аккаунтам покупка запрещена при любом ответе Steam
     else if (t.kind === 'sub') {
       // перед покупкой сверяем вживую, нет ли игр набора на аккаунте: за уже купленное Steam деньги возьмёт, а карточек не даст
@@ -792,6 +793,7 @@ async function testWorker(t, acc, me) {
           farm.closeSession(s); acc.refreshToken = '';                                   // Steam просит свежий вход по паролю
           state('повторный вход'); s = await farm.login(acc, opts, false); b = await buy();
         }
+        for (const id of pk.appids) justBought.add(Number(id));
         const paid = b.total / 100;
         res.spent = r2(res.spent + paid); res.bought = true; (res.packs = res.packs || []).push(pk.subid); saveTests();
         if (acc.wallet) acc.wallet.balance = r2(acc.wallet.balance - paid);
@@ -799,6 +801,13 @@ async function testWorker(t, acc, me) {
         addLedger(acc, -paid, acc.wallet ? acc.wallet.balance : null, 'buy', `покупка «${pk.name}»`);
         await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
       }
+    }
+    // Связка наборов: у аккаунта может быть только часть игр задания. Фармим лишь те, что есть на нём (или только что куплены),
+    // иначе программа два часа «набирает время» в играх, которых на аккаунте нет.
+    if (t.kind === 'sub' && t.appids.length > 1) {
+      let mine = null;
+      try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); mine = new Set(((r && r.apps) || []).map((x) => Number(x.appid))); } catch { /* список не получен — оставляем все игры задания */ }
+      if (mine && mine.size) { const keep = t.appids.filter((id) => mine.has(Number(id)) || justBought.has(Number(id))); if (keep.length) opts.onlyApps = keep; }
     }
     opts.fast = (t.fast || []).includes(acc.login);      // опыт: «быстрый» режим фарма на части аккаунтов
     opts.onDrop = (n) => { res.dropped = n; res.dropLog = (res.dropLog || []).concat(Date.now()).slice(-40); };
