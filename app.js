@@ -806,7 +806,7 @@ async function testWorker(t, acc, me) {
     // иначе программа два часа «набирает время» в играх, которых на аккаунте нет.
     if (t.kind === 'sub' && t.appids.length > 1) {
       let mine = null;
-      try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); mine = new Set(((r && r.apps) || []).map((x) => Number(x.appid))); } catch { /* список не получен — оставляем все игры задания */ }
+      try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); mine = new Set(((r && r.apps) || []).map((x) => Number(x.appid))); opts.played = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), Number(x.playtime_forever) || 0])); } catch { /* список не получен — оставляем все игры задания */ }
       if (mine && mine.size) { const keep = t.appids.filter((id) => mine.has(Number(id)) || justBought.has(Number(id))); if (keep.length) opts.onlyApps = keep; }
     }
     opts.fast = (t.fast || []).includes(acc.login);      // опыт: «быстрый» режим фарма на части аккаунтов

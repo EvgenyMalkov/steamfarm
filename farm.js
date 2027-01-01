@@ -246,14 +246,16 @@ function login(acc, opts, useToken = true) {
  * Возвращает {drops: [{appid,name,remaining}], dropped, stopped?}
  */
 /** сколько карточек ещё выпадет в одной игре — со страницы самой игры (она знает это и про игру, которой нет в списке значков); null — не прочиталось */
-async function fetchGameDrops(steamid, cookie, proxy, appid) {
-  let url = `https://steamcommunity.com/profiles/${steamid}/gamecards/${appid}/?l=english`, r = null;
+async function fetchGameDrops(steamid, cookie, proxy, appid, memo = null) {
+  // memo.base — настоящий адрес профиля (/id/имя), выученный по первой переадресации: дальше спрашиваем сразу его, без лишнего запроса
+  let url = `${(memo && memo.base) || `https://steamcommunity.com/profiles/${steamid}`}/gamecards/${appid}/?l=english`, r = null;
   for (let hop = 0; hop < 4; hop++) {
     r = await httpGet(url, { cookie, proxy });
     if (![301, 302, 303, 307].includes(r.status) || !r.location) break;
     const to = new URL(r.location, url);
     if (to.hostname !== 'steamcommunity.com' || /\/login/i.test(to.pathname)) return null;
     if (!to.searchParams.has('l')) to.searchParams.set('l', 'english');
+    if (memo) { const m = /^(.*)\/gamecards\/\d+\/?$/i.exec(to.origin + to.pathname); if (m) memo.base = m[1]; }
     url = to.toString();
   }
   if (!r || r.status !== 200) return null;
@@ -280,7 +282,8 @@ async function farmSession(s, acc, opts) {
     // Проверено 31.12.2026: за 2 часа фарма по одной игре не выпало ни одной карточки. Поэтому сначала набираем по 2 часа во всех купленных играх сразу.
     if (opts.prime && only && !opts.scanOnly) {
       const NEED = 125; let played = new Map();
-      try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); played = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), Number(x.playtime_forever) || 0])); } catch { /* время неизвестно — набираем полностью */ }
+      if (opts.played) played = opts.played;      // список игр уже прочитан вызывающим — второй раз не спрашиваем
+      else try { const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false }); played = new Map(((r && r.apps) || []).map((x) => [Number(x.appid), Number(x.playtime_forever) || 0])); } catch { /* время неизвестно — набираем полностью */ }
       const need = [...only].filter((id) => (played.get(id) || 0) < NEED).slice(0, 30);
       if (need.length) {
         const mins = NEED - Math.min(...need.map((id) => played.get(id) || 0)), until = Date.now() + mins * 60000;
@@ -294,21 +297,35 @@ async function farmSession(s, acc, opts) {
         play([]); await sleep(5000);
       }
     }
-    const known = new Map(); let readFails = 0;      // для купленных игр: последнее известное число карточек со страницы игры
+    const known = new Map(), names = new Map(), memo = {}; let readFails = 0, scanned = false;      // для купленных игр: последнее известное число карточек со страницы игры
     for (;;) {
+      if (opts.prime && only && scanned) {
+        // Экономный круг: весь список значков уже прочитан. Счётчик меняется только у игры, в которую сейчас играем,
+        // поэтому спрашиваем одну её страницу (и те, что ещё ни разу не прочитались), а не все игры заново.
+        const ask = [...only].filter((id) => !known.has(id) || (opts.fast ? known.get(id) > 0 : current && id === current.appid));
+        if (ask.length) state('проверяю карточки');
+        for (const id of ask) {
+          let n = null; try { n = await fetchGameDrops(s.steamid, s.cookie, acc.proxy, id, memo); } catch { /* прокси моргнул — остаёмся на прошлом числе */ }
+          if (n != null) known.set(id, n);
+          if (ask.length > 1) await sleep(1200);
+        }
+        drops = [...only].filter((id) => known.get(id) > 0).map((id) => ({ appid: id, name: names.get(id) || 'игра ' + id, remaining: known.get(id) }));
+      } else {
       state('читаю значки');
-      try { drops = await fetchDrops(s.steamid, s.cookie, acc.proxy); readFails = 0; }
+      try { drops = await fetchDrops(s.steamid, s.cookie, acc.proxy); readFails = 0; scanned = true; }
       catch (e) { if (!opts.prime || ++readFails > 6) throw e; await sleep(8000); }     // прокси моргнул — работаем по прошлым данным
       if (opts.prime && only) {
         // купленных игр может не быть в списке значков — спрашиваем страницу каждой игры
         const listed = new Set(drops.map((g) => g.appid));
+        for (const g of drops) if (only.has(g.appid)) { known.set(g.appid, g.remaining); names.set(g.appid, g.name); }
         for (const id of only) {
           if (listed.has(id)) continue;
-          let n = null; try { n = await fetchGameDrops(s.steamid, s.cookie, acc.proxy, id); } catch { /* */ }
+          let n = null; try { n = await fetchGameDrops(s.steamid, s.cookie, acc.proxy, id, memo); } catch { /* */ }
           if (n != null) known.set(id, n);
           if (known.get(id) > 0) drops.push({ appid: id, name: 'игра ' + id, remaining: known.get(id) });
           await sleep(1200);
         }
+      }
       }
       const mine = only ? drops.filter((g) => only.has(g.appid)) : drops;
       const total = mine.reduce((n, g) => n + g.remaining, 0);
