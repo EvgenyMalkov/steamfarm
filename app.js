@@ -1252,8 +1252,9 @@ function runWatch(why) {
   })().catch((e) => { watchRun.note = String(e.message || e); }).finally(() => { watchRun.running = false; });
   return { ok: true, msg: `Снимаю цены: ${items.length} предметов` };
 }
-setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 20 * 3600e3) runWatch('при запуске'); }, 90000).unref();
-setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 24 * 3600e3) runWatch('по расписанию'); }, 1800e3).unref();
+// Сам по расписанию радар пока не запускается: запросы цен от программы Steam сегодня режет (429). Включим, когда подтвердится рабочий источник.
+const WATCH_AUTO = false;
+setInterval(() => { if (WATCH_AUTO && !process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 24 * 3600e3) runWatch('по расписанию'); }, 1800e3).unref();
 /** разбор снимков: по каждому предмету цена сегодня, середина за прошлые дни, изменение, продажи; и сводка по играм */
 function watchView() {
   const days = Object.keys(watch.days).sort(), today = days[days.length - 1];
@@ -2252,6 +2253,31 @@ async function dropsProbe(login, appids) {
   return out;
 }
 /** проба площадки из-под одного аккаунта: какие запросы Steam принимает от сессий фермы и через какие прокси. Ничего не меняет. */
+/**
+ * Проба адресов: какие адреса Steam и сторонних сайтов отвечают программе и что в ответе. Ничего не меняет.
+ * tests: [{name, url, via: 'direct' — напрямую без входа | 'proxy' — через прокси без входа | 'session' — через прокси под аккаунтом, find: ['строка', ...], headers}]
+ */
+async function urlProbe(tests, cur = 'RUB') {
+  const needAcc = tests.some((t) => t.via !== 'direct');
+  const sc = needAcc ? await scoutOpen(cur) : null;
+  if (needAcc && !sc) return { error: 'нет свободного аккаунта' };
+  const out = [];
+  try {
+    for (const t of tests.slice(0, 20)) {
+      const o = { name: t.name || t.url.slice(0, 60), via: t.via || 'direct' }, t0 = Date.now(), w0 = farm.wireTotal();
+      try {
+        const r = await farm.httpRequest(String(t.url).replace('{steamid}', sc ? sc.s.steamid : ''), { timeout: 30000, tries: 1, headers: t.headers || {}, ...(t.via === 'direct' ? {} : { proxy: sc.acc.proxy }), ...(t.via === 'session' ? { cookie: sc.s.cookie } : {}) });
+        o.status = r.status; o.bytes = (r.body || '').length; o.location = (r.location || '').slice(0, 80);
+        o.found = Object.fromEntries((t.find || []).map((f) => { const i = (r.body || '').indexOf(f); return [f, i < 0 ? null : (r.body || '').slice(Math.max(0, i - 20), i + 140).replace(/\s+/g, ' ')]; }));
+        if (!(t.find || []).length) o.head = (r.body || '').slice(0, 200).replace(/\s+/g, ' ');
+      } catch (e) { o.error = String(e.message || e).slice(0, 80); }
+      o.ms = Date.now() - t0; o.wire = farm.wireTotal() - w0;
+      out.push(o); await farm.sleep(1500);
+    }
+  } finally { if (sc) farm.closeSession(sc.s); }
+  log('Проба адресов: ' + out.map((o) => `${o.name} [${o.via}] — ${o.error || o.status}${o.bytes ? ', ' + o.bytes + ' б' : ''}`).join('; ').slice(0, 900));
+  return { tests: out };
+}
 async function marketProbe(cur) {
   const sc = await scoutOpen(cur);
   if (!sc) return { error: `нет свободного аккаунта с кошельком ${cur}` };
@@ -2916,6 +2942,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
       else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number), consume: !!body.consume });
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
+      else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
