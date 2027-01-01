@@ -1190,17 +1190,20 @@ const WATCH_FULL = new Set([438480, 539720, 562360, 636150]);      // игры �
 // Большие распродажи: перед ними и в первые дни дешёвые карточки скупают под значки, а скины и ключи дешевеют — люди продают их ради денег на игры.
 // Даты 2027 Valve ещё не объявляла: это окна по образцу 2026 года.
 const SALES = [['Зимняя', Date.UTC(2026, 11, 17), Date.UTC(2027, 0, 4, 18)], ['Весенняя (оценка)', Date.UTC(2027, 2, 18), Date.UTC(2027, 2, 25)], ['Летняя (оценка)', Date.UTC(2027, 5, 24), Date.UTC(2027, 6, 8)], ['Осенняя (оценка)', Date.UTC(2027, 8, 30), Date.UTC(2027, 9, 7)], ['Зимняя (оценка)', Date.UTC(2027, 11, 16), Date.UTC(2028, 0, 3)]];
-function watchItems() {
+function watchItems(all = false) {
   const out = WATCH_CORE.filter((x) => !(x[1].startsWith('5612210-') && Date.now() > SALE_END + 35 * 864e5)).map(([appid, hash, label]) => ({ key: appid + '|' + hash, appid, hash, label, game: 0 }));
+  // Остальные игры (их больше 14 тысяч) — по одной карточке и по кругу: треть списка в день, полный обход за три дня. Этого хватает, чтобы заметить скачок цены в разы.
+  const turn = all ? -1 : Math.floor(Date.now() / 864e5) % 3;
   for (const [id, names] of Object.entries(cardNames)) {
-    const list = (names || []).filter((h) => h && !/\(Foil\)/i.test(h));
-    for (const h of (WATCH_FULL.has(Number(id)) ? list : list.slice(0, 2))) out.push({ key: '753|' + h, appid: 753, hash: h, label: 'Карточка игры ' + id, game: Number(id) });
+    const n = Number(id), list = (names || []).filter((h) => h && !/\(Foil\)/i.test(h) && !/^\d+-:/.test(h));
+    if (WATCH_FULL.has(n)) { for (const h of list) out.push({ key: '753|' + h, appid: 753, hash: h, label: 'Карточка игры ' + id, game: n }); continue; }
+    if (list.length && (turn < 0 || n % 3 === turn)) out.push({ key: '753|' + list[0], appid: 753, hash: list[0], label: 'Карточка игры ' + id, game: n });
   }
   return out;
 }
 function runWatch(why) {
   if (watchRun.running) return { error: 'Радар уже снимает цены' };
-  const items = watchItems(), day = new Date().toISOString().slice(0, 10), rec = watch.days[day] || (watch.days[day] = {});
+  const rank = (x) => (!x.game ? 0 : WATCH_FULL.has(x.game) ? 1 : 2), items = watchItems().sort((x, y) => rank(x) - rank(y)), day = new Date().toISOString().slice(0, 10), rec = watch.days[day] || (watch.days[day] = {});
   Object.assign(watchRun, { running: true, done: 0, total: items.length, ok: 0, note: '' });
   (async () => {
     let waits = 0;
@@ -1213,25 +1216,26 @@ function runWatch(why) {
         if (j && j.success) { const low = ops.parsePrice(j.lowest_price), med = ops.parsePrice(j.median_price); rec[it.key] = [low != null ? low / 100 : null, med != null ? med / 100 : null, Number(String(j.volume || '0').replace(/\D/g, '')) || 0]; watchRun.ok++; }
       } catch (e) { watchRun.note = String(e.message || e).slice(0, 60); }
       watchRun.done++;
-      if (watchRun.done % 40 === 0) writeJson(WATCH_FILE, watch);
+      if (watchRun.done % 200 === 0) writeJson(WATCH_FILE, watch);
       await farm.sleep(3500);
     }
-    const keep = Object.keys(watch.days).sort().slice(-120); for (const d of Object.keys(watch.days)) if (!keep.includes(d)) delete watch.days[d];
+    const keep = Object.keys(watch.days).sort().slice(-45); for (const d of Object.keys(watch.days)) if (!keep.includes(d)) delete watch.days[d];
     watch.at = Date.now(); watch.note = watchRun.note; writeJson(WATCH_FILE, watch);
     log(`Радар цен (${why}): снято ${watchRun.ok} из ${items.length}${watchRun.note ? '; ' + watchRun.note : ''}`);
   })().catch((e) => { watchRun.note = String(e.message || e); }).finally(() => { watchRun.running = false; });
-  return { ok: true, msg: `Снимаю цены: ${items.length} предметов, около ${Math.ceil(items.length * 3.6 / 60)} мин` };
+  return { ok: true, msg: `Снимаю цены: ${items.length} предметов, около ${Math.ceil(items.length * 3.6 / 3600 * 10) / 10} ч` };
 }
 setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 20 * 3600e3) runWatch('при запуске'); }, 90000).unref();
 setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 24 * 3600e3) runWatch('по расписанию'); }, 1800e3).unref();
 /** разбор снимков: по каждому предмету цена сегодня, середина за прошлые дни, изменение, продажи; и сводка по играм */
 function watchView() {
-  const days = Object.keys(watch.days).sort(), today = days[days.length - 1], prev = days.slice(-15, -1);
+  const days = Object.keys(watch.days).sort(), today = days[days.length - 1];
   const medOf = (a) => { const x = a.filter((v) => v > 0).sort((p, q) => p - q); return x.length ? x[x.length >> 1] : 0; };
   const rows = [];
-  if (today) for (const it of watchItems()) {
-    const t = watch.days[today][it.key]; if (!t) continue;
-    const price = t[1] || t[0] || 0, base = medOf(prev.map((d) => { const v = watch.days[d][it.key]; return v ? (v[1] || v[0] || 0) : 0; })), vbase = medOf(prev.map((d) => { const v = watch.days[d][it.key]; return v ? v[2] : 0; }));
+  if (today) for (const it of watchItems(true)) {
+    const at = days.slice(-4).reverse().find((d) => watch.days[d][it.key]); if (!at) continue;      // свежая точка: сегодня или в последние дни обхода
+    const t = watch.days[at][it.key], before = days.filter((d) => d < at).slice(-14);
+    const price = t[1] || t[0] || 0, base = medOf(before.map((d) => { const v = watch.days[d][it.key]; return v ? (v[1] || v[0] || 0) : 0; })), vbase = medOf(before.map((d) => { const v = watch.days[d][it.key]; return v ? v[2] : 0; }));
     rows.push({ ...it, low: t[0], price, vol: t[2], base, ratio: base ? price / base : null, vratio: vbase ? t[2] / vbase : null, perDay: Math.floor(t[2] * 0.3) });
   }
   const games = {};
