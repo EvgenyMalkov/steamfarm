@@ -729,6 +729,8 @@ function eligible(item) {
   const cur = item.cur || CFG.walletCurrency, ids = (item.appids || []).map(Number);
   const has = (a) => (a.apps ? ids.filter((id) => a.apps.includes(id)).length : -1);     // сколько игр набора уже на аккаунте; -1 — список игр ещё не читали
   const priceFor = (a) => (item.prices ? item.prices[a.wallet.currency] : a.wallet.currency === cur ? item.price : null);      // набор с ценами по регионам подходит кошельку в любой из этих валют
+  const extra = (item.more || []).reduce((n, m) => n + (Number(m.price) || 0), 0);      // связка наборов: нужен баланс сразу на все, только рублёвые кошельки, и ни одной из игр на аккаунте
+  if (item.more && item.more.length) return base.filter((a) => a.wallet && a.wallet.currency === 'RUB' && a.apps && has(a) === 0 && a.wallet.balance >= (item.price + extra) * 1.02 && a.market && a.market.allowed);
   return base.filter((a) => a.wallet && priceFor(a) > 0 && a.wallet.balance >= priceFor(a) * 1.02 && !(ids.length && has(a) === ids.length))
     .sort((x, y) => { const hx = has(x), hy = has(y); return (hx < 0 ? ids.length + 0.5 : hx) - (hy < 0 ? ids.length + 0.5 : hy); });
 }
@@ -743,7 +745,7 @@ function startTest(item, count, alsoLogins = [], fastLogins = []) {
   if (onlyFarm && !also.length) return { error: 'Ни один из указанных аккаунтов сейчас не доступен для фарма — новых покупок не делаю' };
   const list = onlyFarm ? also : [...also, ...pool.slice(0, Math.max(1, count))];
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, prices: item.prices || null, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
-    sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), fast: fastLogins, results: {} };
+    more: item.more || null, packAppids: item.packAppids || null, sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), fast: fastLogins, results: {} };
   tests.unshift(t); saveTests();
   const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, retry: false, worker: (acc, me) => testWorker(t, acc, me) });
   if (r.error) { tests.shift(); saveTests(); return r; }
@@ -769,28 +771,33 @@ async function testWorker(t, acc, me) {
     else if (t.kind === 'sub') {
       // перед покупкой сверяем вживую, нет ли игр набора на аккаунте: за уже купленное Steam деньги возьмёт, а карточек не даст
       state('сверка игр');
+      const packs = [{ subid: t.subid, name: t.name, price: (t.prices && t.prices[wc]) || t.price, appids: t.packAppids || t.appids }, ...(t.more || [])];      // связка: несколько наборов подряд на один аккаунт
+      let have = null;
       try {
         const r = await s.user.getUserOwnedApps(s.user.steamID, { includePlayedFreeGames: true, includeFreeSub: false });
-        const have = new Set(((r && r.apps) || []).map((x) => Number(x.appid)));
+        have = new Set(((r && r.apps) || []).map((x) => Number(x.appid)));
         acc.apps = [...have].slice(0, 400); acc.appsAt = Date.now();
-        const got = t.appids.filter((id) => have.has(Number(id))).length;
-        if (got === t.appids.length && got) { res.note = 'все игры набора уже есть на аккаунте — покупка не нужна, только фарм'; res.owned = true; saveTests(); }
-        if (got) res.note = `на аккаунте уже есть ${got} из ${t.appids.length} игр набора — карточек будет меньше`;
       } catch (e) { res.note = 'список игр аккаунта получить не удалось — покупаю без сверки'; }
-      if (!res.owned) {
-      state('покупка');
-      const buy = () => ops.buyPackage(s, acc, t.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(((t.prices && t.prices[wc]) || t.price) * 100 * (1 + CFG.maxOverpayPct / 100)) });
-      let b;
-      try { b = await buy(); } catch (e) {
-        if (!e.needFreshLogin) throw e;
-        farm.closeSession(s); acc.refreshToken = '';                                   // Steam просит свежий вход по паролю
-        state('повторный вход'); s = await farm.login(acc, opts, false); b = await buy();
-      }
-      res.spent = b.total / 100; res.bought = true; saveTests();
-      if (acc.wallet) acc.wallet.balance = r2(acc.wallet.balance - res.spent);
-      if (acc.salesBal != null) acc.salesBal = r2(acc.salesBal - res.spent);
-      addLedger(acc, -res.spent, acc.wallet ? acc.wallet.balance : null, 'buy', `покупка «${t.name}»`);
-      await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
+      if (t.more && !have) throw new Error('список игр не получен — связку наборов без сверки не покупаю');
+      for (const pk of packs) {
+        const got = have ? pk.appids.filter((id) => have.has(Number(id))).length : 0;
+        if (got === pk.appids.length && got) { res.note = ((res.note ? res.note + '; ' : '') + `«${pk.name}»: все игры уже есть — не покупаю`); if (packs.length === 1) res.owned = true; saveTests(); continue; }
+        if (got && t.more) { res.note = ((res.note ? res.note + '; ' : '') + `«${pk.name}»: часть игр уже есть — не покупаю`); continue; }
+        if (got) res.note = `на аккаунте уже есть ${got} из ${pk.appids.length} игр набора — карточек будет меньше`;
+        state(packs.length > 1 ? `покупка «${pk.name}»` : 'покупка');
+        const buy = () => ops.buyPackage(s, acc, pk.subid, { country: (WCUR[wc] || WCUR.RUB)[1], maxTotal: Math.round(pk.price * 100 * (1 + CFG.maxOverpayPct / 100)) });
+        let b;
+        try { b = await buy(); } catch (e) {
+          if (!e.needFreshLogin) throw e;
+          farm.closeSession(s); acc.refreshToken = '';                                   // Steam просит свежий вход по паролю
+          state('повторный вход'); s = await farm.login(acc, opts, false); b = await buy();
+        }
+        const paid = b.total / 100;
+        res.spent = r2(res.spent + paid); res.bought = true; (res.packs = res.packs || []).push(pk.subid); saveTests();
+        if (acc.wallet) acc.wallet.balance = r2(acc.wallet.balance - paid);
+        if (acc.salesBal != null) acc.salesBal = r2(acc.salesBal - paid);
+        addLedger(acc, -paid, acc.wallet ? acc.wallet.balance : null, 'buy', `покупка «${pk.name}»`);
+        await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
       }
     }
     opts.fast = (t.fast || []).includes(acc.login);      // опыт: «быстрый» режим фарма на части аккаунтов
