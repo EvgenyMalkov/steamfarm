@@ -1177,6 +1177,82 @@ function schemesList() {
   const rank = (s) => (s.state[1] === 'ok' ? 0 : s.state[1] === 'warn' ? 1 : 2);
   return { list: list.sort((a, b) => rank(a) - rank(b) || (b.pct ?? -999) - (a.pct ?? -999)), at: schemeData.at, saleOn, gem, sale };
 }
+// ---------- радар цен: ежедневный снимок цен и продаж по нашим предметам и по всем играм, чьи карточки программа знает ----------
+// Запросы идут напрямую, без прокси и без входа (публичный адрес priceoverview, ответ — сотни байт): трафик прокси не тратится.
+// Цель — видеть тренд (сколько выставлять в день, чтобы не давить цену) и ловить всплески: игра, чьи карточки вдруг подорожали в разы.
+const WATCH_FILE = path.join(DATA, 'price-watch.json');
+let watch = readJson(WATCH_FILE, { days: {}, at: 0, note: '' });      // days['2027-01-01']['753|hash'] = [мин. цена ₽, медиана ₽, продаж за сутки]
+const watchRun = { running: false, done: 0, total: 0, ok: 0, note: '' };
+const WATCH_CORE = [[753, '753-Sack of Gems', 'Мешок самоцветов'], [440, 'Mann Co. Supply Crate Key', 'Ключ TF2'], [440, 'Tour of Duty Ticket', 'Билет TF2'],
+  ...['730-SWAT', '730-FBI', '730-Balkan', '730-Anarchist', '730-IDF'].map((h) => [753, h, 'Карточка CS2']), [753, '730-B', 'Фон CS2'], [753, '730-Guarded', 'Фон CS2'],
+  ...['Snow Pines', 'Snow Glow', 'Winter Retreat', 'Snow Dragon', 'Snowdrift', 'Frosty Fellows', 'Moonlit Cabin', 'Fir Friends', 'Warm Lights', 'Flurry Friends'].map((n) => [753, '5612210-' + n, 'Карточка зимней распродажи'])];
+const WATCH_FULL = new Set([438480, 539720, 562360, 636150]);      // игры набора NukGames: следим за каждой карточкой
+// Большие распродажи: перед ними и в первые дни дешёвые карточки скупают под значки, а скины и ключи дешевеют — люди продают их ради денег на игры.
+// Даты 2027 Valve ещё не объявляла: это окна по образцу 2026 года.
+const SALES = [['Зимняя', Date.UTC(2026, 11, 17), Date.UTC(2027, 0, 4, 18)], ['Весенняя (оценка)', Date.UTC(2027, 2, 18), Date.UTC(2027, 2, 25)], ['Летняя (оценка)', Date.UTC(2027, 5, 24), Date.UTC(2027, 6, 8)], ['Осенняя (оценка)', Date.UTC(2027, 8, 30), Date.UTC(2027, 9, 7)], ['Зимняя (оценка)', Date.UTC(2027, 11, 16), Date.UTC(2028, 0, 3)]];
+function watchItems() {
+  const out = WATCH_CORE.filter((x) => !(x[1].startsWith('5612210-') && Date.now() > SALE_END + 35 * 864e5)).map(([appid, hash, label]) => ({ key: appid + '|' + hash, appid, hash, label, game: 0 }));
+  for (const [id, names] of Object.entries(cardNames)) {
+    const list = (names || []).filter((h) => h && !/\(Foil\)/i.test(h));
+    for (const h of (WATCH_FULL.has(Number(id)) ? list : list.slice(0, 2))) out.push({ key: '753|' + h, appid: 753, hash: h, label: 'Карточка игры ' + id, game: Number(id) });
+  }
+  return out;
+}
+function runWatch(why) {
+  if (watchRun.running) return { error: 'Радар уже снимает цены' };
+  const items = watchItems(), day = new Date().toISOString().slice(0, 10), rec = watch.days[day] || (watch.days[day] = {});
+  Object.assign(watchRun, { running: true, done: 0, total: items.length, ok: 0, note: '' });
+  (async () => {
+    let waits = 0;
+    for (const it of items) {
+      if (rec[it.key]) { watchRun.done++; watchRun.ok++; continue; }
+      try {
+        const r = await farm.httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${it.appid}&currency=5&market_hash_name=${encodeURIComponent(it.hash)}`, { timeout: 20000, tries: 1 });
+        if (r.status === 429) { if (++waits > 3) { watchRun.note = 'Steam ограничил частоту запросов — продолжу в следующий раз'; break; } await farm.sleep(5 * 60000); continue; }
+        const j = JSON.parse(r.body || 'null');
+        if (j && j.success) { const low = ops.parsePrice(j.lowest_price), med = ops.parsePrice(j.median_price); rec[it.key] = [low != null ? low / 100 : null, med != null ? med / 100 : null, Number(String(j.volume || '0').replace(/\D/g, '')) || 0]; watchRun.ok++; }
+      } catch (e) { watchRun.note = String(e.message || e).slice(0, 60); }
+      watchRun.done++;
+      if (watchRun.done % 40 === 0) writeJson(WATCH_FILE, watch);
+      await farm.sleep(3500);
+    }
+    const keep = Object.keys(watch.days).sort().slice(-120); for (const d of Object.keys(watch.days)) if (!keep.includes(d)) delete watch.days[d];
+    watch.at = Date.now(); watch.note = watchRun.note; writeJson(WATCH_FILE, watch);
+    log(`Радар цен (${why}): снято ${watchRun.ok} из ${items.length}${watchRun.note ? '; ' + watchRun.note : ''}`);
+  })().catch((e) => { watchRun.note = String(e.message || e); }).finally(() => { watchRun.running = false; });
+  return { ok: true, msg: `Снимаю цены: ${items.length} предметов, около ${Math.ceil(items.length * 3.6 / 60)} мин` };
+}
+setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 20 * 3600e3) runWatch('при запуске'); }, 90000).unref();
+setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 24 * 3600e3) runWatch('по расписанию'); }, 1800e3).unref();
+/** разбор снимков: по каждому предмету цена сегодня, середина за прошлые дни, изменение, продажи; и сводка по играм */
+function watchView() {
+  const days = Object.keys(watch.days).sort(), today = days[days.length - 1], prev = days.slice(-15, -1);
+  const medOf = (a) => { const x = a.filter((v) => v > 0).sort((p, q) => p - q); return x.length ? x[x.length >> 1] : 0; };
+  const rows = [];
+  if (today) for (const it of watchItems()) {
+    const t = watch.days[today][it.key]; if (!t) continue;
+    const price = t[1] || t[0] || 0, base = medOf(prev.map((d) => { const v = watch.days[d][it.key]; return v ? (v[1] || v[0] || 0) : 0; })), vbase = medOf(prev.map((d) => { const v = watch.days[d][it.key]; return v ? v[2] : 0; }));
+    rows.push({ ...it, low: t[0], price, vol: t[2], base, ratio: base ? price / base : null, vratio: vbase ? t[2] / vbase : null, perDay: Math.floor(t[2] * 0.3) });
+  }
+  const games = {};
+  for (const r of rows.filter((x) => x.game)) { const g = games[r.game] || (games[r.game] = { game: r.game, n: 0, price: 0, base: 0, vol: 0 }); g.n++; g.price += r.price; g.base += r.base || 0; g.vol += r.vol; }
+  const glist = Object.values(games).map((g) => ({ ...g, price: g.price / g.n, base: g.base / g.n, vol: Math.round(g.vol / g.n), ratio: g.base ? g.price / g.base : null }));
+  const next = SALES.filter((x) => x[2] > Date.now())[0];
+  return { days: days.length, today, rows, core: rows.filter((x) => !x.game), up: glist.filter((g) => g.ratio && g.ratio >= 1.5 && g.vol >= 5).sort((a, b) => b.ratio - a.ratio).slice(0, 15), down: glist.filter((g) => g.ratio && g.ratio <= 0.7).sort((a, b) => a.ratio - b.ratio).slice(0, 8), nuk: rows.filter((x) => WATCH_FULL.has(x.game)), games: glist.length, next };
+}
+function watchBlock() {
+  const v = watchView(), pct = (r) => (r == null ? '<span class="mut">мало данных</span>' : `<span class="${r >= 1.15 ? 'ok' : r <= 0.87 ? 'bad' : 'mut'}">${r >= 1 ? '+' : ''}${Math.round((r - 1) * 100)}%</span>`);
+  const sale = v.next ? (Date.now() >= v.next[1] ? `Сейчас идёт ${v.next[0].toLowerCase()} распродажа, до ${dt(v.next[2])}: дешёвые карточки скупают под значки — время продавать карточки; ключи и скины в эти дни дешевле обычного.` : `Следующая большая распродажа — ${v.next[0].toLowerCase()}, с ${dt(v.next[1])} (через ${Math.ceil((v.next[1] - Date.now()) / 864e5)} дн.). Карточки выгоднее продавать в её дни, ключи и скины в её дни дешевеют.`) : '';
+  const nukSum = v.nuk.reduce((n, x) => n + x.price, 0), nukVol = v.nuk.length ? Math.round(v.nuk.reduce((n, x) => n + x.vol, 0) / v.nuk.length) : 0;
+  const coreRows = v.core.map((x) => `<tr><td>${esc(x.label)}<div class="mut" style="font-size:12px">${esc(x.hash)}</div></td><td class="num">${nf(x.price, 2)} ₽</td><td class="num">${pct(x.ratio)}</td><td class="num">${nf(x.vol)}</td></tr>`).join('');
+  const upRows = v.up.map((g) => `<tr><td>Игра ${g.game}</td><td class="num">${nf(g.price, 2)} ₽</td><td class="num"><span class="ok">×${nf(g.ratio, 1)}</span></td><td class="num">${nf(g.vol)}</td></tr>`).join('');
+  return `<div class="panel"><div class="head"><h3 style="margin:0">Радар цен</h3><form style="margin:0" onsubmit="post('/api/watch/run',{},{stay:true});return false"><button${watchRun.running ? ' disabled' : ''}>${watchRun.running ? `Снимаю: ${watchRun.done} из ${watchRun.total}` : 'Снять цены сейчас'}</button></form></div>
+<p class="sub" style="margin:8px 0 12px">${v.today ? `Снимок за ${esc(v.today)}, дней в истории: ${v.days}, игр под наблюдением: ${nf(v.games)}.` : 'Снимков ещё нет — первый будет через пару минут после запуска программы.'} Цены — середина продаж за сутки в рублях, «изменение» — к середине за прошлые две недели (появится, когда накопится история). ${esc(sale)}</p>
+${v.nuk.length ? `<p class="sub" style="margin:0 0 12px"><b>Карточки NukGames:</b> все ${v.nuk.length} карточек стоят ${nf(nukSum, 1)} ₽ по цене покупателя; в среднем ${nf(nukVol)} продаж в сутки на карточку — чтобы не давить цену, выставлять не больше ${nf(Math.floor(nukVol * 0.3))} штук каждой карточки в день.</p>` : ''}
+${upRows ? `<h3 style="margin:0 0 6px">Игры, где карточки подорожали в полтора раза и больше</h3><div class="wrap"><table><thead><tr><th>Игра</th><th class="num">Цена карточки</th><th class="num">К прошлым неделям</th><th class="num">Продаж в сутки</th></tr></thead><tbody>${upRows}</tbody></table></div>` : ''}
+${coreRows ? `<details style="margin-top:10px"><summary>Наши основные предметы (${v.core.length})</summary><div class="wrap"><table><thead><tr><th>Предмет</th><th class="num">Цена</th><th class="num">Изменение</th><th class="num">Продаж в сутки</th></tr></thead><tbody>${coreRows}</tbody></table></div></details>` : ''}
+${watch.note ? `<p class="hint" style="margin:8px 0 0">${esc(watch.note)}</p>` : ''}</div>`;
+}
 function schemesBlock() {
   const s = schemesList();
   const rows = s.list.map((x, i) => `<tr><td><b>${i + 1}. ${esc(x.name)}</b><div class="mut" style="max-width:56ch;white-space:normal">${esc(x.how)}</div><div class="mut" style="max-width:56ch;white-space:normal;font-size:12px;margin-top:4px">${esc(x.note)}</div></td>
@@ -1198,6 +1274,7 @@ function pageScheme() {
 <p class="sub">На кошельках ${nf(t.total)} ₽. Пока идёт зимняя распродажа (до 4 января, 21:00 МСК), каждый скрафченный значок даёт карточку распродажи. Выпавшее нельзя передать 7 дней после покупки карточек — сбор с 7 января.</p>
 <div class="cards">${card(nf(t.total) + ' ₽', 'на кошельках всего')}${card(nf(t.all), `аккаунтов с балансом от ${SET_RUB} ₽`)}${card(nf(t.ready), 'из них готовы: площадка открыта', t.ready ? 'ok' : '')}${card(nf(t.readyCrafts), 'значков можно скрафтить сейчас', t.readyCrafts ? 'ok' : '')}${card(nf(c.crafts), `значков скрафчено · потрачено ${nf(c.spent, 2)} ₽`, c.crafts ? 'ok' : '')}</div>
 ${schemesBlock()}
+${watchBlock()}
 <div class="panel"><h3>Деньги по ступеням</h3><div class="wrap"><table><thead><tr><th>Баланс</th><th>Что можно</th><th class="num">Аккаунтов</th><th class="num">Сумма</th><th>Площадка</th></tr></thead><tbody>${tierRows}</tbody></table></div></div>
 ${step(1, 'Проверить площадку', unknown17 ? badge('не проверено ' + nf(unknown17), 'warn') : badge('проверено', 'ok'), `<p class="sub">Вход на аккаунт и один лёгкий запрос к Steam. Идёт медленно, по одному аккаунту на прокси, чтобы Steam не резал запросы.</p>
 <form class="form" onsubmit="post('/api/marketcheck',{minRub:+this.minRub.value,limit:+this.limit.value,conc:+this.conc.value});return false">${field('Баланс от, ₽', `<input name="minRub" type="number" min="1" value="${CHEAP_RUB}">`)}${field('Сколько аккаунтов', '<input name="limit" type="number" min="0" value="0">')}${field('Одновременно', '<input name="conc" type="number" min="1" max="300" value="60">')}${jobBtn('Проверить', 'pri')}<span class="hint">0 — все, у кого площадка ещё не проверена</span></form>`)}
@@ -2435,6 +2512,7 @@ function buildReport() {
   { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln(`по проводу всего ${mb(farm.wireTotal())} МБ за ${farm.wire.conns} соединений с прокси (точный счёт: веб-запросы + вход аккаунтов + связь со Steam)`); ln(`новых соединений ${t.conns || 0} (по ~8 КБ каждое, уже в сумме); не учтено: вход аккаунтов и их постоянная связь со Steam во время фарма`); if (proxyHeal.at) ln(`самолечение прокси: перепроверено ${proxyHeal.tested}, не отвечают ${proxyHeal.bad}, пересажено аккаунтов ${proxyHeal.moved}${proxyHeal.note ? '; ' + proxyHeal.note : ''}`); }
   { const sl = schemesList(); ln(`\n== СПОСОБЫ (цены ${sl.at ? 'от ' + ago(sl.at) : 'ручной замер, не обновлялись'}) ==`); for (const x of sl.list) ln(`  ${x.name}: затраты ${r2(x.cost)} ₽, выход ${r2(x.out)} ₽, ${x.pct == null ? '—' : (x.pct > 0 ? '+' : '') + x.pct + '%'}; ${x.fit}; ${x.time}; ${x.traffic}; ${x.state[0]}`); }
   { const cs = claimSummary(); if (Object.keys(cs).length) { ln(`\n== ЗАБРАТЬ БЕСПЛАТНОЕ ==`); for (const [k, b] of Object.entries(cs)) ln(`  ${k}: аккаунтов ${b.n}, лицензия выдана ${b.lic}, сервер предметов ответил ${b.welcome}, с предметами ${b.withItems}; предметы: ${Object.entries(b.items).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([i, n]) => i + ' ×' + n).join(', ') || '—'}; ошибки: ${Object.entries(b.err).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([e, n]) => e + ' ×' + n).join('; ') || 'нет'}`); } }
+  { const v = watchView(); ln(`\n== РАДАР ЦЕН ==`); if (!v.today) ln('снимков ещё нет'); else { ln(`снимок ${v.today}, дней истории ${v.days}, предметов ${v.rows.length}, игр ${v.games}${watch.note ? '; ' + watch.note : ''}${watchRun.running ? `; идёт съём: ${watchRun.done} из ${watchRun.total}` : ''}`); for (const x of v.core) ln(`  ${x.label} (${x.hash}): ${x.price} ₽, мин. ${x.low} ₽, продаж ${x.vol}${x.ratio ? ', к прошлым неделям ×' + x.ratio.toFixed(2) : ''}`); if (v.nuk.length) ln(`  NukGames: ${v.nuk.length} карточек, сумма ${r2(v.nuk.reduce((n, x) => n + x.price, 0))} ₽, по играм: ${[...WATCH_FULL].map((id) => { const c = v.nuk.filter((x) => x.game === id); return id + ' — ' + (c.length ? r2(c.reduce((n, x) => n + x.price, 0) / c.length) + ' ₽ × ' + c.length + ', продаж ' + Math.round(c.reduce((n, x) => n + x.vol, 0) / c.length) : 'нет данных'); }).join('; ')}`); for (const g of v.up) ln(`  ВСПЛЕСК игра ${g.game}: ${r2(g.price)} ₽, ×${g.ratio.toFixed(1)} к прошлым неделям, продаж ${g.vol}`); for (const g of v.down) ln(`  падение игра ${g.game}: ${r2(g.price)} ₽, ×${g.ratio.toFixed(2)}`); } }
   ln(`\n== КРАФТ ЗНАЧКОВ ==`);
   if (!craftLog.length) ln('не запускался');
   for (const c of craftLog.slice(-12)) ln(`  ${new Date(c.at).toISOString().slice(5, 16).replace('T', ' ')} ${c.login}: игра ${c.appid}, куплено карточек ${c.bought}, потрачено ${c.spent ?? '?'}, значок ${c.crafted ? 'скрафчен' : 'нет'}, выпало: ${(c.got || c.drops || []).join(', ') || '—'}, самоцветов ${c.gems}; шаги: ${c.steps.slice(-4).join(' → ')}`);
@@ -2795,6 +2873,12 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/proxies/fix') out = fixProxies();
       else if (u.pathname === '/api/proxies/prune') out = pruneProxies();
       else if (u.pathname === '/api/craft') out = startCraft({ appid: Number(body.appid) || 730, count: Number(body.count) || 1, maxRub: Number(body.maxRub) || 30, grind: body.grind !== false, login: body.login ? String(body.login) : '', capRub: Number(body.capRub) || 0 });
+      else if (u.pathname === '/api/watch/run') out = runWatch('по кнопке');
+      else if (u.pathname === '/api/watch/names') {      // названия карточек игры на площадке: {appid, names: [...]}; без names — показать, что известно
+        const id = Number(body.appid) || 0, names = (body.names || []).map(String).filter((h) => h.startsWith(id + '-')).slice(0, 40);
+        if (id && names.length) { cardNames[id] = names; writeJson(NAMES_FILE, cardNames); }
+        out = { ok: true, games: Object.keys(cardNames).length, known: Object.fromEntries([...WATCH_FULL, ...(id ? [id] : [])].map((x) => [x, (cardNames[x] || []).length])) };
+      }
       else if (u.pathname === '/api/schemes/refresh') out = await refreshSchemes('по кнопке');
       else if (u.pathname === '/api/marketcheck') out = startMarketCheck({ minRub: Number(body.minRub) || 11, limit: Number(body.limit) || 0, conc: Number(body.conc) || 60, recheck: !!body.recheck });
       else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
