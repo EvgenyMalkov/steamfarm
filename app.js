@@ -3057,7 +3057,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/test') {
         let item = null; try { item = JSON.parse(Buffer.from(String(body.item || ''), 'base64').toString('utf8')); } catch { /* */ }
         if (item && item.prices && body.cur && body.cur !== 'all') { const c = String(body.cur); item.prices = item.prices[c] ? { [c]: item.prices[c] } : {}; }      // покупка только на кошельках выбранной валюты
-        const resumeList = body.resume && item ? [...new Set(tests.filter((x) => x.subid === item.subid).flatMap((x) => x.logins || []))] : null;      // «дофармить купленные»: все аккаунты прошлых запусков этого набора
+        const alsoSubs = [...(body.resume && item ? [item.subid] : []), ...(Array.isArray(body.alsoSubs) ? body.alsoSubs.map(Number) : [])];      // «дофармить купленные»: все аккаунты прошлых запусков этих наборов
+        const resumeList = alsoSubs.length && item ? [...new Set(tests.filter((x) => alsoSubs.includes(x.subid)).flatMap((x) => x.logins || []))] : null;      // «дофармить купленные»: все аккаунты прошлых запусков этого набора
         out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, resumeList || (Array.isArray(body.also) ? body.also.map(String) : []), Array.isArray(body.fast) ? body.fast.map(String) : []) : { error: 'Не понял, что тестировать' };
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
