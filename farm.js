@@ -27,17 +27,32 @@ function agentFor(proxy) {
 }
 
 /** Запрос через прокси аккаунта; opts.form — тело POST в виде формы. Возвращает {status, body, location} */
-function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {} } = {}) {
+// учёт трафика через прокси: сколько байт пришло и ушло по видам запросов (прокси оплачиваются по трафику)
+const traffic = { since: Date.now(), total: 0, by: {} };
+function trafficKind(url) {
+  const u = String(url);
+  if (/\/badges/.test(u)) return 'значки';
+  if (/\/gamecards\//.test(u)) return 'страница игры';
+  if (/\/inventory\//.test(u)) return 'инвентарь';
+  if (/\/market\/pricehistory/.test(u)) return 'история продаж';
+  if (/\/market\//.test(u)) return 'площадка';
+  if (/store\.steampowered|checkout/.test(u)) return 'магазин';
+  if (/api\.steampowered/.test(u)) return 'API Steam';
+  if (/mobileconf|tradeoffer/.test(u)) return 'обмены и подтверждения';
+  return 'прочее';
+}
+function httpRequest(url, { cookie = '', proxy = '', timeout = 30000, form = null, headers = {}, method = '' } = {}) {
   return new Promise((resolve, reject) => {
     const body = form ? new URLSearchParams(form).toString() : null;
     const req = https.request(url, {
-      method: form ? 'POST' : 'GET',
+      method: method || (form ? 'POST' : 'GET'),
       agent: agentFor(proxy),
       // Ответы просим сжатыми: страница значков — сотни килобайт, через медленный прокси несжатая не успевала за 30 с (отсюда «читаю значки: timeout»)
       headers: { Cookie: cookie, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9', 'Accept-Encoding': 'gzip, deflate',
         ...(form ? { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'Content-Length': Buffer.byteLength(body) } : {}), ...headers },
     }, (res) => {
       const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+      if (proxy) { const k = trafficKind(url), t = traffic.by[k] || (traffic.by[k] = { n: 0, bytes: 0 }); t.n++; const add = (n) => { t.bytes += n; traffic.total += n; }; add(600 + (body ? body.length : 0) + cookie.length); res.on('data', (c) => add(c.length)); }
       const out = enc === 'gzip' ? res.pipe(zlib.createGunzip()) : enc === 'deflate' ? res.pipe(zlib.createInflate()) : res;
       let data = '';
       out.setEncoding('utf8');
@@ -257,4 +272,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { traffic, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };

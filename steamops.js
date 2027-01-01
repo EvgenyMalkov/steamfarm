@@ -298,7 +298,8 @@ async function marketAccess(s, acc) {
   let r = null, raw = null, err = '';
   for (let i = 0; i < 3 && !raw; i++) {          // прокси моргают: до трёх попыток
     // Отметку о доступе Steam кладёт в cookie прямо при открытии страницы площадки; отдельный адрес eligibilitycheck отвечает 429 (проба 01.01.2027)
-    try { r = await httpRequest('https://steamcommunity.com/market/', { cookie: s.cookie, proxy: acc.proxy, timeout: 45000 }); }
+    // Запрос HEAD: нужны только заголовки ответа, сама страница (650 КБ) не скачивается — бережём трафик прокси
+    try { r = await httpRequest('https://steamcommunity.com/market/', { cookie: s.cookie, proxy: acc.proxy, timeout: 30000, method: i < 2 ? 'HEAD' : 'GET' }); }
     catch (e) { err = String(e.message || e).slice(0, 40); r = null; await sleep(3000); continue; }
     raw = (r.setCookie || []).map((c) => /^webTradeEligibility=([^;]+)/.exec(c)).filter(Boolean).map((m) => m[1])[0];
     if (!raw) await sleep(2500);

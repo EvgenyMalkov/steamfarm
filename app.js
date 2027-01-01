@@ -2113,6 +2113,7 @@ function buildReport() {
   ln(`курсы Steam: ${fx.steam ? 'свой замер по ключу TF2, ' + ago(fx.steamAt) + ' — ' + Object.entries(fx.steam).map(([c, v]) => `${c} ${+v.toPrecision(4)}`).join(', ') : 'нет'}; продажи за 30 дней: игр ${Object.values(liquidity).filter((l) => l.sales30 != null).length}`);
   ln(`\n== ИСТОЧНИКИ ДАННЫХ РЫНКА ==`);
   for (const [k, v] of Object.entries((d && d.sources) || {})) ln(`  ${v.ok ? 'OK ' : 'НЕТ'} ${k}: ${v.note}`);
+  { const t = farm.traffic, mb = (n) => (n / 1048576).toFixed(1); ln(`\n== ТРАФИК ЧЕРЕЗ ПРОКСИ (веб-запросы программы с ${new Date(t.since).toISOString().slice(5, 16).replace('T', ' ')} UTC) ==`); ln(`всего ${mb(t.total)} МБ; ${Object.entries(t.by).sort((a, b) => b[1].bytes - a[1].bytes).map(([k, v]) => `${k}: ${mb(v.bytes)} МБ за ${v.n} запр.`).join('; ') || 'запросов не было'}`); ln('не учтено: постоянное соединение аккаунтов со Steam во время фарма и сборщик рынка'); }
   ln(`\n== КРАФТ ЗНАЧКОВ ==`);
   if (!craftLog.length) ln('не запускался');
   for (const c of craftLog.slice(-12)) ln(`  ${new Date(c.at).toISOString().slice(5, 16).replace('T', ' ')} ${c.login}: игра ${c.appid}, куплено карточек ${c.bought}, потрачено ${c.spent ?? '?'}, значок ${c.crafted ? 'скрафчен' : 'нет'}, выпало: ${(c.got || c.drops || []).join(', ') || '—'}, самоцветов ${c.gems}; шаги: ${c.steps.slice(-4).join(' → ')}`);
