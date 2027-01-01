@@ -187,6 +187,7 @@ async function sendCards(s, acc, to, { appids, perOffer = 200, onState } = {}) {
   const cards = (await getCards(s, acc)).filter((c) => c.tradable && (!want || want.has(c.appid)));
   const out = { cards: 0, byApp: {}, offers: [], confirmed: 0 };
   if (!cards.length) return out;
+  await ackTrade(s, acc);
   const referer = `https://steamcommunity.com/tradeoffer/new/?partner=${to.partner}&token=${to.token}`;
   let needConf = false;
   for (let i = 0; i < cards.length; i += perOffer) {
@@ -208,6 +209,7 @@ async function sendCards(s, acc, to, { appids, perOffer = 200, onState } = {}) {
 }
 /** Принять входящий обмен id от отправителя partner64 (сессия получателя) */
 async function acceptOffer(s, acc, id, partner64) {
+  await ackTrade(s, acc);
   const r = await httpRequest(`https://steamcommunity.com/tradeoffer/${id}/accept`, { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: `https://steamcommunity.com/tradeoffer/${id}/`, Origin: 'https://steamcommunity.com' },
     form: { sessionid: cookieVal(s.cookie, 'sessionid'), serverid: 1, tradeofferid: id, partner: partner64, captcha: '' } });
   const j = tryJson(r.body);
@@ -504,7 +506,18 @@ function countSets(cards, sizes = {}) {
 async function ownTradeUrl(s, acc) {
   const r = await profileRequest(s, acc, 'tradeoffers/privacy', {});
   const m = /tradeoffer\/new\/\?partner=(\d+)&(?:amp;)?token=([\w-]+)/.exec(r.body || '');
-  return m ? parseTradeUrl(`partner=${m[1]}&token=${m[2]}`) : null;
+  if (m) return parseTradeUrl(`partner=${m[1]}&token=${m[2]}`);
+  // страница не отдала ссылку (профиль не настроен, переадресация) — спрашиваем ключ обмена через само подключение Steam, как это делает Standard
+  if (!s.user) return null;
+  const t = await unified(s.user, 'Econ.GetTradeOfferAccessToken#1', 'CEcon_GetTradeOfferAccessToken_Request', 'CEcon_GetTradeOfferAccessToken_Response', { generate_new_token: false }).catch(() => null);
+  if (!t || !t.trade_offer_access_token) return null;
+  return parseTradeUrl(`partner=${(BigInt(s.steamid) - 76561197960265728n).toString()}&token=${t.trade_offer_access_token}`);
+}
+/** один раз на аккаунт подтвердить предупреждение Steam о защите обменов — без этого новые обмены не отправляются и не принимаются */
+async function ackTrade(s, acc) {
+  if (acc.tradeAck) return;
+  const r = await httpRequest('https://steamcommunity.com/trade/new/acknowledge', { cookie: s.cookie, proxy: acc.proxy, headers: { Referer: 'https://steamcommunity.com/', Origin: 'https://steamcommunity.com' }, form: { sessionid: cookieVal(s.cookie, 'sessionid'), message: 1 }, timeout: 20000 }).catch(() => null);
+  if (r && r.status === 200) acc.tradeAck = Date.now();
 }
 /** отправить получателю to конкретные предметы инвентаря Steam [{assetid, amount}] одним обменом; возвращает {offer, confirmed} */
 async function sendItems(s, acc, to, items) {
@@ -564,4 +577,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ackTrade, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
