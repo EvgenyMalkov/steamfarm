@@ -1970,6 +1970,56 @@ async function grindProbe(login, appid = 730) {
   log(`Проба самоцветов ${acc.login}: ${out.items.map((i) => `${i.name} — ${i.gems ? i.gems + ' самоцв.' : i.error}`).join('; ') || 'фонов и смайликов нет'}`);
   return out;
 }
+/**
+ * Проба «бесплатного»: на одном аккаунте взять бесплатные лицензии, при желании запустить игру и поздороваться с её сервером предметов (как это делает клиент игры),
+ * потом показать, что появилось в инвентаре игры и что Steam пишет про карточки. Денег не тратит.
+ */
+async function freeProbe(login, { licenses = [], play = 0, gc = false, minutes = 2, inv = null, cards = [] } = {}) {
+  const acc = login ? accounts.find((a) => a.login === login) : accounts.find((a) => a.status === 'ok' && a.maFile !== false && !isBadProxy(a.proxyBase || a.proxy) && a.market && a.market.known && a.market.allowed);
+  if (!acc) return { error: 'нет подходящего аккаунта' };
+  if (job && !job.finishedAt) return { error: 'идёт задание' };
+  const s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec });
+  const out = { limited: !!acc.limited, licenses: null, gc: [], inv: null, cards: [] };
+  const readInv = async () => {
+    const r = await farm.httpRequest(`https://steamcommunity.com/inventory/${s.steamid}/${inv[0]}/${inv[1]}?l=english&count=200`, { cookie: s.cookie, proxy: acc.proxy });
+    if (r.status !== 200) return { status: r.status, body: String(r.body || '').slice(0, 80) };
+    const j = JSON.parse(r.body || 'null') || {};
+    return { total: (j.assets || []).length, items: (j.descriptions || []).slice(0, 15).map((d) => ({ name: d.name, type: d.type, tradable: d.tradable, marketable: d.marketable, notes: (d.descriptions || []).map((x) => String(x.value || '').replace(/<[^>]+>/g, ' ')).filter((v) => /trad|market|gift|not usable|restricted/i.test(v)).join(' | ').slice(0, 200) })) };
+  };
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    if (inv) { try { out.invBefore = await readInv(); } catch (e) { out.invBefore = { error: String(e.message || e) }; } }
+    if (licenses.length) {
+      try { const r = await s.user.requestFreeLicense(licenses); out.licenses = { packages: r.grantedPackageIds || [], apps: r.grantedAppIds || [] }; }
+      catch (e) { out.licenses = { error: farm.eres(e) }; }
+      await farm.sleep(3000);
+    }
+    if (play) {
+      const onGc = (appid, type, payload) => { if (appid === play && out.gc.length < 12) out.gc.push({ type, bytes: payload ? payload.length : 0 }); };
+      s.user.on('receivedFromGC', onGc);
+      s.user.gamesPlayed([play]);
+      await farm.sleep(6000);
+      const end = Date.now() + Math.max(1, Math.min(20, minutes)) * 60000;
+      while (Date.now() < end) {
+        if (gc && !out.gc.some((m) => m.type === 4004)) { try { s.user.sendToGC(play, 4006, {}, Buffer.alloc(0)); } catch (e) { out.gcError = String(e.message || e); } }      // 4006 — приветствие клиента, 4004 — ответ сервера предметов
+        await farm.sleep(10000);
+      }
+      s.user.gamesPlayed([]); s.user.removeListener('receivedFromGC', onGc);
+      await farm.sleep(5000);
+    }
+    if (inv) { try { out.inv = await readInv(); } catch (e) { out.inv = { error: String(e.message || e) }; } }
+    for (const id of cards) {
+      try {
+        const r = await ops.profileRequest(s, acc, `gamecards/${id}/?l=english`, {});
+        const m = /progress_info_bold[^>]*>([^<]*)</.exec(r.body), h = /card_drop_info_header[^>]*>([^<]*)</.exec(r.body), b = /card_drop_info_body[^>]*>([\s\S]{0,400}?)<\/div>/.exec(r.body);
+        out.cards.push({ appid: id, status: r.status, info: [m && m[1], h && h[1], b && b[1].replace(/<[^>]+>/g, ' ')].filter(Boolean).map((x) => x.replace(/\s+/g, ' ').trim()).join(' | ').slice(0, 400) || 'текста о карточках нет', cardsOnPage: (r.body.match(/badge_card_set_card/g) || []).length });
+      } catch (e) { out.cards.push({ appid: id, error: String(e.message || e) }); }
+      await farm.sleep(1500);
+    }
+  } finally { farm.closeSession(s); }
+  log('Проба бесплатного: ' + JSON.stringify(out).slice(0, 700));
+  return out;
+}
 /** проба карточек на одном аккаунте: есть ли игры, сколько наиграно, что Steam пишет про выпадение карточек. Ничего не меняет. */
 async function dropsProbe(login, appids) {
   const acc = accounts.find((a) => a.login === login);
@@ -2657,6 +2707,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/marketcheck') out = startMarketCheck({ minRub: Number(body.minRub) || 11, limit: Number(body.limit) || 0, conc: Number(body.conc) || 60, recheck: !!body.recheck });
       else if (u.pathname === '/api/probe/grind') out = await grindProbe(String(body.login || ''), Number(body.appid) || 730);
       else if (u.pathname === '/api/probe/transfer') out = await transferProbe(String(body.from || ''), String(body.to || ''));
+      else if (u.pathname === '/api/probe/free') out = await freeProbe(String(body.login || ''), { licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, minutes: Number(body.minutes) || 2, inv: Array.isArray(body.inv) ? body.inv.map(Number) : null, cards: (body.cards || []).map(Number) });
       else if (u.pathname === '/api/probe/drops') out = await dropsProbe(String(body.login || ''), (body.appids || []).map(Number));
       else if (u.pathname === '/api/probe') out = await marketProbe(String(body.cur || CFG.walletCurrency || 'RUB'));
       else if (u.pathname === '/api/market') {

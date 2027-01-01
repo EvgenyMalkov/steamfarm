@@ -99,7 +99,7 @@ function httpOnce(url, { cookie = '', proxy = '', timeout = 30000, form = null, 
       out.on('end', () => resolve({ status: res.statusCode, body: data, location: res.headers.location || '', setCookie: res.headers['set-cookie'] || [] }));
     });
     req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
-    const hard = setTimeout(() => req.destroy(new Error('timeout')), Math.max(timeout * 2, 60000));      // прокси может молча не соединиться — тогда обычный таймаут не сработает
+    const hard = setTimeout(() => req.destroy(new Error('timeout')), timeout + 15000);      // прокси может молча не соединиться — тогда обычный таймаут не сработает
     req.on('close', () => clearTimeout(hard));
     req.on('socket', (sock) => {
       if (!sock.listenerCount('error')) sock.on('error', () => {});

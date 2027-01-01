@@ -417,10 +417,11 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
   if (!j) { dump('createbuyorder', `HTTP ${r.status}\n${r.body}`); throw new Error(`заявка на покупку: HTTP ${r.status}${r.status === 404 ? ' — адрес закрыт' : r.status === 429 ? ' — Steam режет запросы' : ''}`); }
   if (!j.buy_orderid) throw new Error('заявка на покупку: ' + String(j.message || JSON.stringify(j)).replace(/<[^>]+>/g, ' ').slice(0, 160));
   const orderid = String(j.buy_orderid), bal0 = getBalance ? getBalance() : null; let lastSt = '';
-  for (let t = 0; t < waitSec; t += 5) {
+  const until = Date.now() + waitSec * 1000;      // ждём по часам: на медленном прокси каждый опрос сам тянулся до двух минут, и «45 секунд» превращались в 15 минут
+  while (Date.now() < until) {
     await sleep(5000);
     let st = null;
-    try { st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), timeout: 20000 })).body); }
+    try { st = tryJson((await httpRequest(`https://steamcommunity.com/market/getbuyorderstatus/?sessionid=${encodeURIComponent(sid)}&buy_orderid=${orderid}`, { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), timeout: 10000, tries: 1 })).body); }
     catch { /* прокси моргнул — заявка уже стоит, просто спросим ещё раз */ }
     if (st) lastSt = JSON.stringify(st).slice(0, 160);
     // надёжнее всего — кошелёк: Steam сам присылает новый баланс, как только заявка исполнилась (проверено 01.01.2027: статус заявки «исполнена» не показал, а деньги списались)
@@ -428,7 +429,7 @@ async function buyCommodity(s, acc, hash, maxPrice, currencyId, { waitSec = 45, 
     if (st && st.success == 1 && (st.purchased == 1 || Number(st.quantity_remaining) === 0 || (st.purchases || []).length)) return { bought: true, orderid, paid: (st.purchases || []).reduce((n, x) => n + (Number(x.price_total) || 0), 0) || null };
   }
   let c = null;
-  for (let i = 0; i < 3 && !(c && c.success == 1); i++) { try { c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid } })).body); } catch { await sleep(3000); } }
+  for (let i = 0; i < 3 && !(c && c.success == 1); i++) { try { c = tryJson((await httpRequest('https://steamcommunity.com/market/cancelbuyorder/', { cookie: s.cookie, proxy: acc.proxy, headers: AJAX_HEAD(s, ref), form: { sessionid: sid, buy_orderid: orderid }, timeout: 15000 })).body); } catch { await sleep(3000); } }
   if (getBalance && bal0 != null && getBalance() != null && getBalance() < bal0 - 0.0001) return { bought: true, orderid, paid: Math.round((bal0 - getBalance()) * 100) };
   return { bought: false, orderid, note: 'не исполнилась за ' + waitSec + ' с — ' + (c && c.success == 1 ? 'снята' : 'снять не удалось (заявка могла исполниться или висит)') + (lastSt ? '; статус: ' + lastSt : '') };
 }
@@ -494,4 +495,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { profileRequest, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
