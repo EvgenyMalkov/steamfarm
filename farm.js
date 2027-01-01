@@ -77,6 +77,7 @@ function trafficKind(url) {
   if (/\/gamecards\//.test(u)) return 'страница игры';
   if (/\/inventory\//.test(u)) return 'инвентарь';
   if (/\/market\/pricehistory/.test(u)) return 'история продаж';
+  if (/\/market\/priceoverview/.test(u)) return 'радар цен';
   if (/\/market\//.test(u)) return 'площадка';
   if (/store\.steampowered|checkout/.test(u)) return 'магазин';
   if (/api\.steampowered/.test(u)) return 'API Steam';

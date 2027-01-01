@@ -1178,7 +1178,7 @@ function schemesList() {
   return { list: list.sort((a, b) => rank(a) - rank(b) || (b.pct ?? -999) - (a.pct ?? -999)), at: schemeData.at, saleOn, gem, sale };
 }
 // ---------- радар цен: ежедневный снимок цен и продаж по нашим предметам и по всем играм, чьи карточки программа знает ----------
-// Запросы идут напрямую, без прокси и без входа (публичный адрес priceoverview, ответ — сотни байт): трафик прокси не тратится.
+// Запросы идут без входа через прокси фермы, по четыре на адрес (публичный адрес priceoverview, ответ — сотни байт): домашний адрес не трогается, трафик — около 10 МБ на полный обход.
 // Цель — видеть тренд (сколько выставлять в день, чтобы не давить цену) и ловить всплески: игра, чьи карточки вдруг подорожали в разы.
 const WATCH_FILE = path.join(DATA, 'price-watch.json');
 let watch = readJson(WATCH_FILE, { days: {}, at: 0, note: '' });      // days['2027-01-01']['753|hash'] = [мин. цена ₽, медиана ₽, продаж за сутки]
@@ -1206,25 +1206,41 @@ function runWatch(why) {
   const rank = (x) => (!x.game ? 0 : WATCH_FULL.has(x.game) ? 1 : 2), items = watchItems().sort((x, y) => rank(x) - rank(y)), day = new Date().toISOString().slice(0, 10), rec = watch.days[day] || (watch.days[day] = {});
   Object.assign(watchRun, { running: true, done: 0, total: items.length, ok: 0, note: '' });
   (async () => {
-    let waits = 0;
-    for (const it of items) {
-      if (rec[it.key]) { watchRun.done++; watchRun.ok++; continue; }
-      try {
-        const r = await farm.httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${it.appid}&currency=5&market_hash_name=${encodeURIComponent(it.hash)}`, { timeout: 20000, tries: 1 });
-        if (r.status === 429) { if (++waits > 6) { watchRun.note = 'Steam ограничил частоту запросов — продолжу в следующий раз'; break; } watchRun.note = `Steam ответил 429 — пауза 5 минут (${waits}-я)`; await farm.sleep(5 * 60000); continue; }
-        if (r.status !== 200) watchRun.note = 'HTTP ' + r.status; else if (watchRun.note.startsWith('Steam ответил 429')) watchRun.note = '';
-        const j = JSON.parse(r.body || 'null');
-        if (j && j.success) { const low = ops.parsePrice(j.lowest_price), med = ops.parsePrice(j.median_price); rec[it.key] = [low != null ? low / 100 : null, med != null ? med / 100 : null, Number(String(j.volume || '0').replace(/\D/g, '')) || 0]; watchRun.ok++; }
-      } catch (e) { watchRun.note = String(e.message || e).slice(0, 60); }
-      watchRun.done++;
-      if (watchRun.done % 200 === 0) writeJson(WATCH_FILE, watch);
-      await farm.sleep(3500);
-    }
+    // Запросы идут через прокси фермы, по четыре на адрес и по одному соединению: домашний адрес не трогаем, а на каждый прокси приходится пара запросов в сутки.
+    // Прокси нет — идём напрямую, медленно.
+    const pool = proxies.filter((p) => !isBadProxy(p) && !isTemplate(p)).sort(() => Math.random() - 0.5);
+    const queue = items.filter((it) => !rec[it.key]); watchRun.done = items.length - queue.length; watchRun.ok = watchRun.done;
+    let pi = 0, limited = 0, stop = false;
+    const one = async (it, proxy) => {
+      const r = await farm.httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${it.appid}&currency=5&market_hash_name=${encodeURIComponent(it.hash)}`, { timeout: 15000, tries: 1, ...(proxy ? { proxy } : {}) });
+      if (r.status === 429) return 'limit';
+      if (r.status !== 200) return 'bad';
+      const j = JSON.parse(r.body || 'null');
+      if (j && j.success) { const low = ops.parsePrice(j.lowest_price), med = ops.parsePrice(j.median_price); rec[it.key] = [low != null ? low / 100 : null, med != null ? med / 100 : null, Number(String(j.volume || '0').replace(/\D/g, '')) || 0]; watchRun.ok++; }
+      return 'ok';
+    };
+    const worker = async () => {
+      while (queue.length && !stop) {
+        const proxy = pool.length ? pool[pi++ % pool.length] : '';
+        for (let k = 0; k < (proxy ? 4 : 1) && queue.length && !stop; k++) {
+          const it = queue.shift(); let res = 'bad';
+          try { res = await one(it, proxy); } catch (e) { res = 'bad'; }
+          if (res === 'limit') { limited++; it.tries = (it.tries || 0) + 1; if (it.tries < 3) queue.push(it); else watchRun.done++; if (limited > 60 && watchRun.ok < limited) { stop = true; watchRun.note = 'Steam ограничивает запросы и через прокси — продолжу позже'; } if (!proxy) await farm.sleep(5 * 60000); break; }
+          if (res === 'bad') { it.tries = (it.tries || 0) + 1; if (it.tries < 2) { queue.push(it); break; } }
+          watchRun.done++;
+          if (watchRun.done % 300 === 0) writeJson(WATCH_FILE, watch);
+          await farm.sleep(proxy ? 1500 : 3500);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: pool.length ? 5 : 1 }, worker));
     const keep = Object.keys(watch.days).sort().slice(-45); for (const d of Object.keys(watch.days)) if (!keep.includes(d)) delete watch.days[d];
-    watch.at = Date.now(); watch.note = watchRun.note; writeJson(WATCH_FILE, watch);
-    log(`Радар цен (${why}): снято ${watchRun.ok} из ${items.length}${watchRun.note ? '; ' + watchRun.note : ''}`);
+    const good = watchRun.ok >= items.length * 0.5;
+    watch.at = good ? Date.now() : Date.now() - 22 * 3600e3;      // неудачный снимок повторяем часа через два, а не через сутки
+    watch.note = watchRun.note; writeJson(WATCH_FILE, watch);
+    log(`Радар цен (${why}): снято ${watchRun.ok} из ${items.length}, отказов по частоте ${limited}${watchRun.note ? '; ' + watchRun.note : ''}`);
   })().catch((e) => { watchRun.note = String(e.message || e); }).finally(() => { watchRun.running = false; });
-  return { ok: true, msg: `Снимаю цены: ${items.length} предметов, около ${Math.ceil(items.length * 3.6 / 3600 * 10) / 10} ч` };
+  return { ok: true, msg: `Снимаю цены: ${items.length} предметов` };
 }
 setTimeout(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 20 * 3600e3) runWatch('при запуске'); }, 90000).unref();
 setInterval(() => { if (!process.env.FARM_FAKE && Date.now() - (watch.at || 0) > 24 * 3600e3) runWatch('по расписанию'); }, 1800e3).unref();
