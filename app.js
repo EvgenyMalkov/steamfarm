@@ -731,7 +731,7 @@ function eligible(item) {
   return base.filter((a) => a.wallet && a.wallet.currency === cur && a.wallet.balance >= item.price * 1.02 && !(ids.length && has(a) === ids.length))
     .sort((x, y) => { const hx = has(x), hy = has(y); return (hx < 0 ? ids.length + 0.5 : hx) - (hy < 0 ? ids.length + 0.5 : hy); });
 }
-function startTest(item, count, alsoLogins = []) {
+function startTest(item, count, alsoLogins = [], fastLogins = []) {
   if (job && !job.finishedAt) return { error: 'Уже идёт задание — дождись его окончания' };
   const also = accounts.filter((a) => alsoLogins.includes(a.login) && a.status === 'ok' && a.shared_secret && !inRunningTest().has(a.login));   // аккаунты, где набор уже куплен: им только фарм
   const pool = eligible(item).filter((a) => !also.includes(a));
@@ -742,7 +742,7 @@ function startTest(item, count, alsoLogins = []) {
   if (onlyFarm && !also.length) return { error: 'Ни один из указанных аккаунтов сейчас не доступен для фарма — новых покупок не делаю' };
   const list = onlyFarm ? also : [...also, ...pool.slice(0, Math.max(1, count))];
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
-    sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), results: {} };
+    sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), fast: fastLogins, results: {} };
   tests.unshift(t); saveTests();
   const r = runJob({ type: `Тест «${t.name}»`, list, conc: CFG.farmConcurrency, perProxy: CFG.farmPerProxy, retry: false, worker: (acc, me) => testWorker(t, acc, me) });
   if (r.error) { tests.shift(); saveTests(); return r; }
@@ -792,6 +792,8 @@ async function testWorker(t, acc, me) {
       await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
       }
     }
+    opts.fast = (t.fast || []).includes(acc.login);      // опыт: «быстрый» режим фарма на части аккаунтов
+    opts.onDrop = (n) => { res.dropped = n; res.dropLog = (res.dropLog || []).concat(Date.now()).slice(-40); };
     const f = await farm.farmSession(s, acc, opts);
     res.dropped = f.dropped; saveTests();
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
@@ -1178,7 +1180,7 @@ function schemesList() {
   return { list: list.sort((a, b) => rank(a) - rank(b) || (b.pct ?? -999) - (a.pct ?? -999)), at: schemeData.at, saleOn, gem, sale };
 }
 // ---------- радар цен: ежедневный снимок цен и продаж по нашим предметам и по всем играм, чьи карточки программа знает ----------
-// Запросы идут без входа через прокси фермы, по четыре на адрес (публичный адрес priceoverview, ответ — сотни байт): домашний адрес не трогается, трафик — около 10 МБ на полный обход.
+// Запросы идут из-под своих рублёвых аккаунтов через их прокси (адрес priceoverview, ответ — сотни байт), до 150 на аккаунт: домашний адрес не трогается.
 // Цель — видеть тренд (сколько выставлять в день, чтобы не давить цену) и ловить всплески: игра, чьи карточки вдруг подорожали в разы.
 const WATCH_FILE = path.join(DATA, 'price-watch.json');
 let watch = readJson(WATCH_FILE, { days: {}, at: 0, note: '' });      // days['2027-01-01']['753|hash'] = [мин. цена ₽, медиана ₽, продаж за сутки]
@@ -1206,34 +1208,42 @@ function runWatch(why) {
   const rank = (x) => (!x.game ? 0 : WATCH_FULL.has(x.game) ? 1 : 2), items = watchItems().sort((x, y) => rank(x) - rank(y)), day = new Date().toISOString().slice(0, 10), rec = watch.days[day] || (watch.days[day] = {});
   Object.assign(watchRun, { running: true, done: 0, total: items.length, ok: 0, note: '' });
   (async () => {
-    // Запросы идут через прокси фермы, по четыре на адрес и по одному соединению: домашний адрес не трогаем, а на каждый прокси приходится пара запросов в сутки.
-    // Прокси нет — идём напрямую, медленно.
-    const pool = proxies.filter((p) => !isBadProxy(p) && !isTemplate(p)).sort(() => Math.random() - 0.5);
+    // Без входа Steam на этот адрес отвечает 429 и с домашнего адреса, и через прокси (проверено 01.01.2027). Поэтому спрашиваем из-под своих аккаунтов:
+    // берём рублёвые аккаунты с живой сохранённой веб-сессией (вход не нужен), при нехватке — входим ещё на несколько. На аккаунт до 150 запросов по одному соединению.
     const queue = items.filter((it) => !rec[it.key]); watchRun.done = items.length - queue.length; watchRun.ok = watchRun.done;
-    let pi = 0, limited = 0, stop = false;
-    const one = async (it, proxy) => {
-      const r = await farm.httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${it.appid}&currency=5&market_hash_name=${encodeURIComponent(it.hash)}`, { timeout: 15000, tries: 1, ...(proxy ? { proxy } : {}) });
+    const isRub = (a) => a.wallet && a.wallet.currency === 'RUB', busyNow = () => (job && !job.finishedAt ? new Set(job.active.keys()) : new Set());
+    const need = Math.max(4, Math.min(40, Math.ceil(queue.length / 150)));
+    let scouts = accounts.filter((a) => a.status === 'ok' && isRub(a) && !isBadProxy(a.proxyBase || a.proxy) && !busyNow().has(a.login) && farm.savedWeb(a, 20)).sort(() => Math.random() - 0.5).slice(0, need);
+    if (scouts.length < need && queue.length) {
+      const more = accounts.filter((a) => a.status === 'ok' && isRub(a) && a.shared_secret && !a.limited && !isBadProxy(a.proxyBase || a.proxy) && !busyNow().has(a.login) && !scouts.includes(a) && a.market && a.market.known && a.market.allowed).sort(() => Math.random() - 0.5).slice(0, need - scouts.length);
+      for (const a of more) { try { const x = await farm.login(a, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec }); if (x.refreshToken) a.refreshToken = x.refreshToken; farm.closeSession(x); scouts.push(a); } catch { /* этот не вошёл — берём следующего */ } await farm.sleep(1500); }
+      save();
+    }
+    watchRun.scouts = scouts.length;
+    if (!scouts.length && queue.length) watchRun.note = 'нет аккаунтов для запросов';
+    let limited = 0, stop = false;
+    const one = async (it, acc) => {
+      const w = farm.savedWeb(acc, 24);
+      const r = await farm.httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=${it.appid}&currency=5&market_hash_name=${encodeURIComponent(it.hash)}`, { timeout: 15000, tries: 1, proxy: acc.proxy, cookie: w ? w.cookie : '' });
       if (r.status === 429) return 'limit';
       if (r.status !== 200) return 'bad';
       const j = JSON.parse(r.body || 'null');
       if (j && j.success) { const low = ops.parsePrice(j.lowest_price), med = ops.parsePrice(j.median_price); rec[it.key] = [low != null ? low / 100 : null, med != null ? med / 100 : null, Number(String(j.volume || '0').replace(/\D/g, '')) || 0]; watchRun.ok++; }
       return 'ok';
     };
-    const worker = async () => {
-      while (queue.length && !stop) {
-        const proxy = pool.length ? pool[pi++ % pool.length] : '';
-        for (let k = 0; k < (proxy ? 4 : 1) && queue.length && !stop; k++) {
-          const it = queue.shift(); let res = 'bad';
-          try { res = await one(it, proxy); } catch (e) { res = 'bad'; }
-          if (res === 'limit') { limited++; it.tries = (it.tries || 0) + 1; if (it.tries < 3) queue.push(it); else watchRun.done++; if (limited > 60 && watchRun.ok < limited) { stop = true; watchRun.note = 'Steam ограничивает запросы и через прокси — продолжу позже'; } if (!proxy) await farm.sleep(5 * 60000); break; }
-          if (res === 'bad') { it.tries = (it.tries || 0) + 1; if (it.tries < 2) { queue.push(it); break; } }
-          watchRun.done++;
-          if (watchRun.done % 300 === 0) writeJson(WATCH_FILE, watch);
-          await farm.sleep(proxy ? 1500 : 3500);
-        }
+    const worker = async (acc) => {
+      let strikes = 0;
+      for (let k = 0; k < 150 && queue.length && !stop && strikes < 3; k++) {
+        const it = queue.shift(); let res = 'bad';
+        try { res = await one(it, acc); } catch (e) { res = 'bad'; }
+        if (res === 'ok') { strikes = 0; watchRun.done++; }
+        else { strikes++; if (res === 'limit') limited++; it.tries = (it.tries || 0) + 1; if (it.tries < 3) queue.push(it); else watchRun.done++; await farm.sleep(res === 'limit' ? 20000 : 4000); }
+        if (watchRun.done % 300 === 0) writeJson(WATCH_FILE, watch);
+        await farm.sleep(2000);
       }
     };
-    await Promise.all(Array.from({ length: pool.length ? 5 : 1 }, worker));
+    await Promise.all(scouts.map(worker));
+    if (queue.length && !watchRun.note) watchRun.note = limited > watchRun.ok ? 'Steam ограничивает запросы — продолжу позже' : `осталось ${queue.length} — доберу в следующий заход`;
     const keep = Object.keys(watch.days).sort().slice(-45); for (const d of Object.keys(watch.days)) if (!keep.includes(d)) delete watch.days[d];
     const good = watchRun.ok >= items.length * 0.5;
     watch.at = good ? Date.now() : Date.now() - 22 * 3600e3;      // неудачный снимок повторяем часа через два, а не через сутки
@@ -2880,7 +2890,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/update') out = await applyUpdate();
       else if (u.pathname === '/api/test') {
         let item = null; try { item = JSON.parse(Buffer.from(String(body.item || ''), 'base64').toString('utf8')); } catch { /* */ }
-        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, Array.isArray(body.also) ? body.also.map(String) : []) : { error: 'Не понял, что тестировать' };
+        out = item && Array.isArray(item.appids) ? startTest({ ...item, sell: body.sell === 'keep' ? 'keep' : 'market' }, body.count != null ? Number(body.count) || 0 : 1, Array.isArray(body.also) ? body.also.map(String) : [], Array.isArray(body.fast) ? body.fast.map(String) : []) : { error: 'Не понял, что тестировать' };
       } else if (u.pathname === '/api/test/refresh') out = refreshTest(String(body.id || ''));
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);

@@ -312,11 +312,27 @@ async function farmSession(s, acc, opts) {
       }
       const mine = only ? drops.filter((g) => only.has(g.appid)) : drops;
       const total = mine.reduce((n, g) => n + g.remaining, 0);
-      if (before != null && total < before) dropped += before - total;
+      if (before != null && total < before) { dropped += before - total; if (opts.onDrop) opts.onDrop(dropped); }
       before = total;
       if (opts.scanOnly) break;
       const todo = mine.filter((g) => !skipped.has(g.appid));
       if (!todo.length) break;
+      if (opts.fast && todo.length > 1) {
+        // Опыт «быстрый фарм»: 5 минут играем во все оставшиеся игры сразу, потом по 8 секунд в каждую отдельно.
+        // Так делает «быстрый режим» Idle Master: Steam пересчитывает выпадение, когда игра закрывается.
+        const ids = todo.map((g) => g.appid);
+        state(`быстрый режим: ${ids.length} игр сразу, осталось карточек ${total}`);
+        gotItems = false; current = null;
+        for (let round = 0; round < 3 && !gotItems; round++) {
+          play(ids);
+          const till = Date.now() + 5 * 60000;
+          while (Date.now() < till && !gotItems) { if (gone()) throw new Error(lost); if (opts.shouldStop && opts.shouldStop()) return { drops, dropped, stopped: true }; await sleep(2000); }
+          for (const id of ids) { if (gotItems) break; play([id]); await sleep(8000); }
+          play([]); await sleep(1500);
+        }
+        if (gotItems) await sleep(4000);
+        continue;
+      }
       const next = current && todo.find((g) => g.appid === current.appid) || todo[0];
       if (!current || current.appid !== next.appid) { current = next; since = Date.now(); play([next.appid]); }
       else {
