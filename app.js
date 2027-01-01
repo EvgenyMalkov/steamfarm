@@ -100,7 +100,8 @@ function writeJson(f, v) {
 }
 let accounts = readJson(ACC_FILE, []);   // [{login, password, shared_secret, identity_secret, proxy, ...состояние}]
 let proxies = readJson(PROXY_FILE, []);  // ['http://…', 'socks5://…']
-let tests = readJson(TESTS_FILE, []);    // тесты «купить — выбить — продать»
+let tests = readJson(TESTS_FILE, []);
+for (const t of tests) if (t.status === 'идёт') t.status = 'прерван';      // программа перезапускалась посреди теста — он уже не идёт, его аккаунты свободны    // тесты «купить — выбить — продать»
 const saveTests = () => writeJson(TESTS_FILE, tests);
 // учёт продаж: open[логин][appid] = {n, sum} — что висит на площадке; days['2026-12-29'][appid] = {n, sum} — что продалось в этот день
 let sales = readJson(SALES_FILE, { open: {}, days: {}, syncAt: 0 });
@@ -702,7 +703,11 @@ function startTest(item, count, alsoLogins = []) {
   const also = accounts.filter((a) => alsoLogins.includes(a.login) && a.status === 'ok' && a.shared_secret && !inRunningTest().has(a.login));   // аккаунты, где набор уже куплен: им только фарм
   const pool = eligible(item).filter((a) => !also.includes(a));
   if (!pool.length && !also.length) return { error: item.kind === 'owned' ? 'Нет свободных аккаунтов с невыбитыми карточками этой игры' : `Нет свободных аккаунтов с балансом от ${nf(item.price * 1.02, 2)} ${item.cur || CFG.walletCurrency}. Сначала проверь аккаунты или заведи баланс.` };
-  const list = [...also, ...pool.slice(0, Math.max(also.length ? 0 : 1, count))];
+  // Если просили только дофармить уже купившие аккаунты (count 0) — новых покупок не делаем ни при каком раскладе.
+  // 01.01.2027 здесь была ошибка: список «уже купивших» оказался пустым, и программа купила набор на новом аккаунте.
+  const onlyFarm = alsoLogins.length > 0 && !(count > 0);
+  if (onlyFarm && !also.length) return { error: 'Ни один из указанных аккаунтов сейчас не доступен для фарма — новых покупок не делаю' };
+  const list = onlyFarm ? also : [...also, ...pool.slice(0, Math.max(1, count))];
   const t = { id: Date.now().toString(36), name: item.name, kind: item.kind, subid: item.subid || 0, appids: item.appids, price: item.price || 0, cur: item.kind === 'owned' ? '' : (item.cur || CFG.walletCurrency), expectedProfit: item.profit ?? null,
     sell: item.sell !== 'keep', createdAt: Date.now(), status: 'идёт', logins: list.map((a) => a.login), also: also.map((a) => a.login), results: {} };
   tests.unshift(t); saveTests();
