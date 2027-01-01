@@ -2266,6 +2266,66 @@ function packsPlan() {
 // наборы сдаются ботам уровней за ключи TF2 (или самоцветы), остаток продаётся на площадке с одного кошелька.
 const BOTS_FILE = path.join(DATA, 'bot-sales.json');
 let botSales = readJson(BOTS_FILE, []);      // [{at, hub, bot, kind, keys, sets, cards, offer, chat, error}]
+const CARD_BOTS = [["76561198762727197", "Candy Level Up", 9.5, 10.5], ["76561198438196830", "levelupsteam.me BOT", 9.5, 10.0], ["76561199485900942", "Steam profile Level Up bot", 9.5, 10.0], ["76561198599648473", "lvlupbot.com - verylow #2", 9.5, 10.0], ["76561198405881328", "Luna - Very low", 9.5, 10.0], ["76561198400217484", "PABLO (Cheapest) Level Up", 9.4, 10.0], ["76561199487356453", "Fancy's Cheapest: Level up", 9.3, 10.0], ["76561199466773881", "grizzly level service", 9.3, 9.8], ["76561199519614420", "lvlupbot", 9.0, 10.0], ["76561198599778549", "lvlupbot.com - verylow", 9.0, 9.5], ["76561198716034448", "Rose Level Up", 9.0, 10.0], ["76561198416796725", "Gamezalevelup.com - Very Low", 9.0, 9.5], ["76561199028630452", "NW LevelBot 24/7", 9.0, 10.0], ["76561199135867159", "Disco Lite Level Up", 8.5, 10.0], ["76561199472542478", "Fancy Cheapest 2: Level up", 8.2, 9.5], ["76561199377951147", "lvlupbot.com - mid", 8.0, 8.5], ["76561199841739016", "[LION] VeryLow Level Up #2", 7.5, 8.5], ["76561199044302424", "Maya Mid level up", 7.5, 8.5], ["76561198399550749", "PABLO (Low) Level Up", 7.0, 8.0], ["76561199842121474", "[LION] VeryLow Level Up #1", 7.0, 8.0], ["76561199626698859", "Duobot.com - Overstock", 7.0, 8.0], ["76561199053605589", "Navid Low Level Up Bot", 7.0, 8.5], ["76561198602524182", "lvlupbot.com - veryhigh", 7.0, 7.5], ["76561198378700672", "SH (VeryLow) Level Up", 7.0, 8.0], ["76561199744740941", "grizzlylevels.com-bot 2", 7.0, 9.0], ["76561198413616068", "Sphinx | steamlevelforge.com", 6.6, 6.9], ["76561198357117142", "N!vq's Leveling (Low)", 6.5, 8.0], ["76561198764100852", "lvlupbot.com - ultrahigh", 6.5, 7.0], ["76561199842149973", "[LION] Low Level Up #2", 6.5, 8.0], ["76561199056005482", "Foxxie - Supreme", 6.5, 10.0], ["76561198400932631", "PABLO (Mid) Level Up", 6.0, 7.0], ["76561199136527347", "Duobot.com - VeryLow", 6.0, 7.0], ["76561198353004996", "SH (VeryLow) Level Up #2", 6.0, 7.0], ["76561199260630048", "Card Dragon (Buy/Sell)", 6.0, 7.0], ["76561199067620307", "rodotier LevelUp", 6.0, 8.0], ["76561198763093766", "lvlupbot.com - supreme", 6.0, 6.5], ["76561199842384082", "[LION] Low Level Up #1", 6.0, 8.0], ["76561198312643863", "-ARCH3R- Level Up", 6.0, 7.0], ["76561198357276960", "N!vq's Leveling (Mid)", 5.5, 7.0], ["76561199185634727", "Duobot.com - Low", 5.5, 6.5], ["76561199009188374", "nexit level up bot", 5.5, 7.0], ["76561198599077653", "lvlupbot.com - legendary", 5.5, 6.0], ["76561199861956560", "[LION] Medium Level Up #2", 5.5, 8.0], ["76561198398817968", "PABLO (High) Level Up", 5.0, 6.0], ["76561198368605227", "SH (Low) Level Up", 5.0, 6.0], ["76561199842125248", "[LION] Medium Level Up #1", 5.0, 8.0], ["76561198054044979", "Level Up Bot", 5.0, 10.0], ["76561198599827609", "lvlupbot.com - mythic", 5.0, 5.5], ["76561198331195803", "ENVOY HIGT BOT", 5.0, 8.5], ["76561198605062324", "lvlupbot.com - godlike", 4.5, 5.0], ["76561199164926339", "Duobot.com - Junior", 4.5, 5.5], ["76561199755791209", "[LION] High Level Up", 4.5, 8.0], ["76561198351092688", "SH (Junior) Level Up", 4.2, 5.2], ["76561198864468009", "Duobot.com - High", 4.0, 5.0], ["76561199842107326", "[LION] VeryHigh Level Up", 4.0, 8.0], ["76561199243254659", "Magebot (High) Level Up", 4.0, 5.0], ["76561198354981179", "Alice [BOT] LEVEL-UP RARE SETS", 3.5, 9.0], ["76561199152786475", "SH (High) Level Up", 3.5, 4.5], ["76561199136651298", "Duobot.com - VeryHigh", 3.5, 4.5], ["76561199841921752", "[LION] UltraHigh Level Up", 3.5, 8.0], ["76561199626766859", "Duobot.com - UltraHigh", 3.0, 4.0], ["76561199862112482", "[LION] ExtremeHigh Level Up", 3.0, 8.0], ["76561199845808714", "Duobot.com - Supreme", 2.5, 3.5], ["76561199406864042", "Card Supply #2", 1.0, 7.5], ["76561199485455307", "Fancy's Card Buying", 0.0, 0.0], ["76561197964608815", "Lurker | Buying Steam Cards and Sets", 0.0, 0.0], ["76561198799884281", "Eclipsebun", 0.0, 0.0]];      // [SteamID64, имя, бот продаёт наборов за ключ, бот покупает наборов за ключ] — из каталога steam.supply на 01.01.2027; 0 — скупщик россыпи, курса в каталоге нет
+const SURVEY_FILE = path.join(DATA, 'bot-survey.json');
+let survey = readJson(SURVEY_FILE, { at: 0, rows: [] }); survey.running = false;
+const botName = (id) => (CARD_BOTS.find((b) => b[0] === String(id)) || [])[1] || LVLUP_BOTS[id] || String(id);
+/**
+ * Опрос ботов одним входом хаба: каждому пишем команды и записываем ответ. Ничего не отдаём и не принимаем.
+ * bots — номера SteamID64; пусто — top лучших по курсу из каталога плюс скупщики россыпи.
+ */
+function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
+  const acc = accounts.find((a) => a.login === hub);
+  if (!acc) return { error: 'нет такого хаба' };
+  if (survey.running) return { error: 'Опрос ботов уже идёт' };
+  const list = bots.length ? bots.map(String).filter((x) => /^7656\d{13}$/.test(x)) : [...CARD_BOTS.filter((b) => b[3] > 0).sort((x, y) => x[3] - y[3]).slice(0, top), ...CARD_BOTS.filter((b) => !b[3])].map((b) => b[0]);
+  if (!list.length) return { error: 'список ботов пуст' };
+  survey.running = true; survey.startedAt = Date.now(); survey.total = list.length;
+  const fresh = [];
+  (async () => {
+    let s = null;
+    try {
+      s = await farm.login(acc, hubOpts());
+      if (s.refreshToken) acc.refreshToken = s.refreshToken;
+      const u = s.user, inbox = new Map();
+      u.chat.on('friendMessage', (m) => { try { const id = String(m.steamid_friend); if (!inbox.has(id)) inbox.set(id, []); inbox.get(id).push(String(m.message_no_bbcode || m.message || '').replace(/\s+/g, ' ').slice(0, 400)); } catch { /* */ } });
+      await farm.sleep(4000);
+      const isFriend = (id) => u.myFriends && u.myFriends[id] === 3;
+      for (const id of list) {
+        const meta = CARD_BOTS.find((b) => b[0] === id) || [id, id, 0, 0], row = { bot: id, name: meta[1], buy: meta[3], at: Date.now(), reply: [], error: '' };
+        try {
+          if (!isFriend(id)) {
+            try { await u.addFriend(id); } catch (e) { if (!/DuplicateName|already/i.test(String(e.message))) row.error = 'заявка: ' + farm.eres(e); }
+            for (let i = 0; i < 12 && !isFriend(id); i++) await farm.sleep(2000);
+            if (!isFriend(id)) throw new Error(row.error || 'не принял заявку в друзья');
+            row.error = '';
+          }
+          inbox.set(id, []);
+          for (const c of commands.slice(0, 4)) { await u.chat.sendFriendMessage(id, String(c)); await farm.sleep(6000); }
+          await farm.sleep(3000);
+          row.reply = (inbox.get(id) || []).filter((x) => !/Processing your request|please hold|Welcome to/i.test(x)).slice(-5);
+          const txt = row.reply.join(' ');
+          row.no = !row.reply.length || /not enough|don't have|do not have|no sets|cannot|can't|unfortunately/i.test(txt);
+          const k = /(\d+)\s*(?:TF2?\s*)?keys?/i.exec(txt), n = /(\d+)\s*(?:card\s*)?sets?/i.exec(txt);
+          row.keys = !row.no && k ? Number(k[1]) : 0; row.sets = !row.no && n ? Number(n[1]) : 0;
+        } catch (e) { row.error = String(e.message || e).slice(0, 120); }
+        fresh.push(row); survey.rows = [...fresh, ...survey.rows.filter((r) => !fresh.some((f) => f.bot === r.bot))].slice(0, 120); survey.done = fresh.length; writeJson(SURVEY_FILE, { at: Date.now(), rows: survey.rows });
+        await farm.sleep(2500);
+      }
+    } catch (e) { survey.note = String(e.message || e).slice(0, 160); }
+    finally { if (s) farm.closeSession(s); survey.running = false; survey.at = Date.now(); log(`Опрос ботов: спрошено ${fresh.length}, готовы взять ${fresh.filter((r) => r.keys > 0 || (r.reply.length && !r.no)).length}`); }
+  })();
+  return { ok: true, bots: list.length };
+}
+/** таблица опроса для главной страницы */
+function surveyBlock() {
+  const rows = (survey.rows || []).slice().sort((a, b) => (a.no || a.error ? 1 : 0) - (b.no || b.error ? 1 : 0) || (a.buy || 99) - (b.buy || 99)).slice(0, 40);
+  const when = (t) => new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const head = `<h4 style="margin:16px 0 6px">Опрос ботов ${survey.running ? badge(`идёт: ${nf(survey.done || 0)} из ${nf(survey.total || 0)}`, 'warn') : survey.at ? `<span class="mut">· ${when(survey.at)}</span>` : ''}</h4>`;
+  if (!rows.length) return head + '<p class="mut" style="margin:0">Ещё не спрашивали. Опрос пишет каждому боту команду проверки и записывает ответ; карточки при этом никуда не уходят.</p>';
+  return head + `<div class="wrap"><table><thead><tr><th>Бот</th><th class="num">Наборов за ключ по каталогу</th><th class="num">Набор, ₽</th><th>Ответ на наш инвентарь</th><th>Когда</th></tr></thead><tbody>
+${rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.buy ? nf(r.buy, 1) : '—'}</td><td class="num">${r.buy ? nf(exitState.keyOut / r.buy, 1) : '—'}</td><td>${r.error ? `<span class="warn">${esc(r.error)}</span>` : r.no ? `<span class="mut">${esc((r.reply[0] || 'не ответил').slice(0, 110))}</span>` : `${badge(r.keys ? `берёт на ${r.keys} кл.` : 'ответил', 'ok')} ${esc(r.reply.join(' · ').slice(0, 160))}`}</td><td class="mut">${when(r.at)}</td></tr>`).join('')}</tbody></table></div>`;
+}
 const EXIT_FILE = path.join(DATA, 'exit.json');
 let exitState = readJson(EXIT_FILE, { hub: '', info: null, rates: {}, keyOut: 134, ticketIn: 64 });      // хаб, что на нём лежит, последние курсы ботов, цена ключа и билета у скупщика
 const saveExit = () => writeJson(EXIT_FILE, exitState);
@@ -2284,11 +2344,13 @@ function exitBlock() {
 <div class="cards">${card(e.info ? nf(e.info.sets) : '—', e.info ? `полных наборов на хабе · карточек ${nf(e.info.tradable)} · ${when(e.info.at)}` : 'хаб ещё не читали')}${card(r ? nf(r.setsPerKey, 1) : '—', r ? `наборов за ключ у бота · ${r.gemsPerSet ? nf(r.gemsPerSet) + ' самоцветов за набор · ' : ''}${when(r.at)}` : 'курс бота не спрашивали')}${card(nf(e.keyOut) + ' ₽', `ключ у скупщика${key ? ` · в Steam ${nf(key, 2)} ₽` : ''}`)}${card(setOut ? nf(setOut, 1) + ' ₽' : '—', 'один набор настоящими деньгами')}</div>
 <div class="form" style="margin-top:12px"><form style="margin:0" onsubmit="post('/api/hub/info',{login:'${esc(e.hub)}'});return false"><button ${e.hub ? '' : 'disabled'}>Перечитать хаб</button></form>
 <form style="margin:0" onsubmit="post('/api/bot/talk',{hub:'${esc(e.hub)}',bot:'76561199377951147',commands:['!prices']});return false"><button ${e.hub ? '' : 'disabled'}>Спросить курс у бота</button></form>
+<form style="margin:0" onsubmit="post('/api/bot/survey',{hub:'${esc(e.hub)}',top:15});return false"><button ${e.hub && !survey.running ? '' : 'disabled'}>Опросить 15 лучших ботов</button></form>
 <form style="margin:0" onsubmit="return ask('Собрать карточки купленных наборов на хаб? Обмены необратимы.',()=>post('/api/hub/collect',{login:'${esc(e.hub)}',appids:[],subs:[${[...new Set(tests.filter((x) => x.kind === 'sub').map((x) => x.subid))].join(',')}]}))">${jobBtn('Собрать на хаб', '', !e.hub, 'Хаб не выбран')}</form>
 <form style="margin:0" class="form" onsubmit="post('/api/exit/set',{keyOut:+this.k.value,ticketIn:+this.t.value});return false">${field('Ключ у скупщика, ₽', `<input name="k" type="number" step="1" value="${e.keyOut}" style="width:80px">`)}${field('Билет у скупщика, ₽', `<input name="t" type="number" step="1" value="${e.ticketIn}" style="width:80px">`)}<button>Сохранить</button></form></div>
 ${rows.length ? `<h4 style="margin:16px 0 6px">Что купить на один билет${ticket ? ` (даёт около ${nf(ticket / 1.15, 0)} ₽ на кошелёк)` : ''}</h4><div class="wrap"><table><thead><tr><th>Набор</th><th class="num">Цена</th><th class="num">Игр</th><th class="num">Наборов с аккаунта</th><th class="num">Ботам, настоящими</th><th class="num">Уже есть на аккаунтах</th></tr></thead><tbody>
 ${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a></td><td class="num">${nf(p.rub)} ₽</td><td class="num">${p.games.length}</td><td class="num">${nf(p.sets, 2)}</td><td class="num">${p.out != null ? nf(p.out, 1) + ' ₽' : '—'}</td><td class="num">${nf(p.have)}</td></tr>`).join('')}</tbody></table></div>
 <p class="mut" style="margin:6px 0 0">Число наборов — оценка: с игры падает половина набора. Аккаунтам, где игры уже есть, набор карточек не даст.</p>` : ''}
+${surveyBlock()}
 ${sales.length ? `<h4 style="margin:16px 0 6px">Продажи ботам</h4><div class="wrap"><table><thead><tr><th>Когда</th><th>Бот</th><th class="num">Наборов</th><th class="num">Ключей</th><th class="num">Самоцветов</th><th>Итог</th></tr></thead><tbody>
 ${sales.map((x) => `<tr><td>${when(x.at)}</td><td>${esc(LVLUP_BOTS[x.bot] || x.bot)}</td><td class="num">${nf(x.sets)}</td><td class="num">${nf(x.keys)}</td><td class="num">${nf(x.gems || 0)}</td><td>${x.error ? `<span class="warn">${esc(x.error)}</span>` : x.accepted ? 'принято' : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`;
 }
@@ -3129,6 +3191,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
       else if (u.pathname === '/api/packs/plan') out = packsPlan();
+      else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
+      else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });
       else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0, (body.subs || []).map(Number));
