@@ -32,3 +32,10 @@ test('инвентарь: берутся только карточки', () => {
   assert.strictEqual(r.length, 1);
   assert.strictEqual(r[0].appid, 440);
 });
+
+test('всё, что app.js вызывает из steamops, действительно экспортировано', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, 'app.js'), 'utf8');
+  const used = new Set([...src.matchAll(/\bops\.([A-Za-z_]\w*)\s*\(/g)].map((m) => m[1]));
+  const missing = [...used].filter((n) => typeof ops[n] !== 'function');
+  assert.deepStrictEqual(missing, []);
+});

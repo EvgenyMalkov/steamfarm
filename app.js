@@ -2399,8 +2399,15 @@ async function hubSell(login, appids = [], minRub = 2, opt = {}) {
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     let removed = 0, had = 0;
     if (opt.relist) {      // снять свои лоты и выставить заново: так лоты встают впереди очереди
-      const mine = await ops.myListings(s, acc); had = mine.length;
-      for (const l of mine) { if (await ops.removeListing(s, acc, l.id).catch(() => false)) removed++; await farm.sleep(700); }
+      // страница площадки показывает лоты порциями, поэтому снимаем кругами, пока не останется ни одного
+      const seen = new Set();
+      for (let round = 0; round < 12; round++) {
+        const mine = (await ops.myListings(s, acc)).filter((l) => !seen.has(l.id));
+        if (!mine.length) break;
+        had += mine.length;
+        for (const l of mine) { seen.add(l.id); if (await ops.removeListing(s, acc, l.id).catch(() => false)) removed++; await farm.sleep(600); }
+        await farm.sleep(3000);
+      }
       await farm.sleep(4000);
     }
     const ids = appids.length ? appids : [...new Set((await ops.getCards(s, acc)).map((c) => c.appid))];
