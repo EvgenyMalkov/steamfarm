@@ -2350,6 +2350,7 @@ function exitBlock() {
 ${rows.length ? `<h4 style="margin:16px 0 6px">Что купить на один билет${ticket ? ` (даёт около ${nf(ticket / 1.15, 0)} ₽ на кошелёк)` : ''}</h4><div class="wrap"><table><thead><tr><th>Набор</th><th class="num">Цена</th><th class="num">Игр</th><th class="num">Наборов с аккаунта</th><th class="num">Ботам, настоящими</th><th class="num">Уже есть на аккаунтах</th></tr></thead><tbody>
 ${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a></td><td class="num">${nf(p.rub)} ₽</td><td class="num">${p.games.length}</td><td class="num">${nf(p.sets, 2)}</td><td class="num">${p.out != null ? nf(p.out, 1) + ' ₽' : '—'}</td><td class="num">${nf(p.have)}</td></tr>`).join('')}</tbody></table></div>
 <p class="mut" style="margin:6px 0 0">Число наборов — оценка: с игры падает половина набора. Аккаунтам, где игры уже есть, набор карточек не даст.</p>` : ''}
+${sellerBlock()}
 ${surveyBlock()}
 ${sales.length ? `<h4 style="margin:16px 0 6px">Продажи ботам</h4><div class="wrap"><table><thead><tr><th>Когда</th><th>Бот</th><th class="num">Наборов</th><th class="num">Ключей</th><th class="num">Самоцветов</th><th>Итог</th></tr></thead><tbody>
 ${sales.map((x) => `<tr><td>${when(x.at)}</td><td>${esc(LVLUP_BOTS[x.bot] || x.bot)}</td><td class="num">${nf(x.sets)}</td><td class="num">${nf(x.keys)}</td><td class="num">${nf(x.gems || 0)}</td><td>${x.error ? `<span class="warn">${esc(x.error)}</span>` : x.accepted ? 'принято' : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`;
@@ -2371,6 +2372,93 @@ async function hubInfo(login, opts = {}) {
     if (acc.tradeUrl) { exitState.hub = login; exitState.info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover }; saveExit(); }
     return out;
   } finally { farm.closeSession(s); }
+}
+// ---------- умный продавец: держит лоты хаба первыми в очереди ----------
+// Раз в everyMin минут смотрит цену каждой выставленной карточки. Перебили — снимает лоты этого названия и ставит заново
+// на undercutRub дешевле самого дешёвого чужого, но не ниже minRub и не чаще maxTries раз. Номера лотов ведёт сам (exit.json).
+const SELLER_DEF = { on: false, everyMin: 10, minRub: 2, undercutRub: 0.01, maxTries: 6, appids: [], last: 0 };
+let sellerBusy = false;
+const sellerCfg = () => (exitState.seller = { ...SELLER_DEF, ...(exitState.seller || {}) });
+async function sellerRound(opt = {}) {
+  const st = sellerCfg(), login = exitState.hub, acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'хаб не выбран' };
+  if (sellerBusy) return { error: 'продавец уже работает' };
+  sellerBusy = true;
+  const round = { at: Date.now(), checked: 0, held: 0, relisted: 0, listed: 0, sold: 0, floor: 0, removed: 0, balance: null, note: '' };
+  let s = null;
+  try {
+    s = await farm.login(acc, hubOpts());
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    const lots = exitState.lots || (exitState.lots = {}), want = new Set((st.appids || []).map(Number));
+    const rule = { undercut: Math.max(0, Math.round(st.undercutRub * 100)), floor: Math.round(st.minRub * 100), maxTries: st.maxTries };
+    if (opt.reset) {      // начать с чистого листа: снять все лоты хаба (кругами — страница отдаёт их порциями) и забыть записи
+      const seen = new Set();
+      for (let i = 0; i < 12; i++) {
+        const mine = (await ops.myListings(s, acc)).filter((l) => !seen.has(l.id));
+        if (!mine.length) break;
+        for (const l of mine) { seen.add(l.id); if (await ops.removeListing(s, acc, l.id).catch(() => false)) round.removed++; await farm.sleep(600); }
+        await farm.sleep(3000);
+      }
+      for (const h of Object.keys(lots)) delete lots[h];
+      await farm.sleep(4000);
+    }
+    const group = (cards) => { const g = {}; for (const c of cards) if (c.marketable && want.has(c.appid)) (g[c.hash] = g[c.hash] || []).push(c); return g; };
+    let inv = group(await ops.getCards(s, acc));
+    const hashes = [...new Set([...Object.keys(lots).filter((h) => !lots[h].done), ...Object.keys(inv)])], lows = new Map(), todo = new Map();
+    let pulled = false;
+    for (const h of hashes) {
+      const low = await ops.lowestPrice(h, 5, acc, s).catch(() => null); lows.set(h, low); round.checked++;
+      await farm.sleep(1200);
+      const L = lots[h], d = ops.sellerDecision(low, L, rule);
+      if (d.act === 'sold') { L.done = true; L.soldAt = Date.now(); round.sold += L.ids.length; }
+      else if (d.act === 'hold') { if (L && L.ids && L.ids.length && !L.done) round.held += L.ids.length; }
+      else if (d.act === 'floor') { round.floor += L.ids.length; L.floor = true; }
+      else if (d.act === 'relist') {
+        for (const id of L.ids) { if (await ops.removeListing(s, acc, id).catch(() => false)) round.removed++; await farm.sleep(500); }
+        L.ids = []; L.tries = (L.tries || 0) + 1; pulled = true; todo.set(h, d.price);
+      }
+      if (d.act === 'list' && inv[h]) todo.set(h, d.price);
+    }
+    if (pulled) { await farm.sleep(5000); inv = group(await ops.getCards(s, acc)); }      // снятые карточки возвращаются в инвентарь
+    for (const [h, price] of todo) {
+      const cards = inv[h] || [];
+      if (!cards.length) continue;
+      const receive = ops.sellerGets(price);
+      if (receive < 1) continue;
+      const r = await ops.sellSame(s, acc, cards, receive);
+      const L = lots[h] || (lots[h] = { tries: 0 }), was = L.ids && !L.done ? L.ids : [];
+      L.price = ops.buyerPays(receive); L.receive = receive; L.ids = [...was, ...r.ids]; L.done = false; L.floor = false; L.at = Date.now(); L.n = L.ids.length;
+      if (was.length || L.tries) round.relisted += r.listed; else round.listed += r.listed;
+      if (r.ids.length < r.listed) round.note = 'не у всех лотов известен номер';
+    }
+    await farm.sleep(1500);
+    round.balance = s.user.wallet ? s.user.wallet.balance : null;
+    if (round.balance != null && acc.wallet) acc.wallet.balance = round.balance;
+  } catch (e) { round.note = String(e.message || e).slice(0, 160); }
+  finally {
+    if (s) farm.closeSession(s);
+    sellerBusy = false; st.last = Date.now();
+    const lots = exitState.lots || {};
+    round.open = Object.values(lots).filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0), 0);
+    round.openRub = r2(Object.values(lots).filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0) * (l.receive || 0), 0) / 100);
+    (exitState.sellerLog = exitState.sellerLog || []).push(round); if (exitState.sellerLog.length > 300) exitState.sellerLog.splice(0, exitState.sellerLog.length - 300);
+    saveExit();
+    log(`Умный продавец: проверено ${round.checked}, стоят первыми ${round.held}, перевыставлено ${round.relisted}, выставлено ${round.listed}, ушло ${round.sold}, на полу ${round.floor}, баланс ${round.balance ?? '—'} ₽${round.note ? ' · ' + round.note : ''}`);
+  }
+  return round;
+}
+setInterval(() => { const st = sellerCfg(); if (st.on && exitState.hub && !sellerBusy && Date.now() - (st.last || 0) >= st.everyMin * 60000) sellerRound().catch(() => {}); }, 60000);
+/** блок «умный продавец» для главной страницы */
+function sellerBlock() {
+  const st = sellerCfg(), logs = (exitState.sellerLog || []).slice(-8).reverse(), lots = Object.values(exitState.lots || {});
+  const when = (t) => new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const open = lots.filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0), 0), sold = lots.filter((l) => l.done).reduce((n, l) => n + (l.n || 0), 0);
+  return `<h4 style="margin:16px 0 6px">Умный продавец ${st.on ? badge('включён', 'ok') : badge('выключен', 'warn')} ${sellerBusy ? badge('идёт круг', 'warn') : ''}</h4>
+<p class="mut" style="margin:0 0 8px">Держит лоты хаба первыми в очереди: раз в ${nf(st.everyMin)} мин проверяет цены и, если перебили, ставит заново на ${nf(st.undercutRub, 2)} ₽ дешевле, но не ниже ${nf(st.minRub, 2)} ₽. Лотов на площадке: ${nf(open)}, ушло: ${nf(sold)}.</p>
+<form class="form" style="margin:0" onsubmit="post('/api/seller/set',{on:this.on.checked,everyMin:+this.e.value,minRub:+this.m.value,appids:this.a.value.split(/[ ,]+/).filter(Boolean).map(Number)});return false">
+${field('Включён', `<input name="on" type="checkbox" ${st.on ? 'checked' : ''}>`)}${field('Круг, мин', `<input name="e" type="number" min="3" max="240" value="${st.everyMin}" style="width:70px">`)}${field('Пол цены, ₽', `<input name="m" type="number" step="0.01" min="0.1" value="${st.minRub}" style="width:80px">`)}${field('Игры (appid через запятую)', `<input name="a" value="${esc((st.appids || []).join(', '))}" style="width:220px">`)}<button>Сохранить</button></form>
+${logs.length ? `<div class="wrap" style="margin-top:8px"><table><thead><tr><th>Круг</th><th class="num">Проверено</th><th class="num">Стоят первыми</th><th class="num">Перевыставлено</th><th class="num">Ушло</th><th class="num">На полу</th><th class="num">Лотов осталось</th><th class="num">Баланс хаба</th></tr></thead><tbody>
+${logs.map((r) => `<tr><td>${when(r.at)}${r.note ? ` <span class="warn">${esc(r.note)}</span>` : ''}</td><td class="num">${nf(r.checked)}</td><td class="num">${nf(r.held)}</td><td class="num">${nf(r.relisted + r.listed)}</td><td class="num">${nf(r.sold)}</td><td class="num">${nf(r.floor)}</td><td class="num">${nf(r.open ?? 0)}</td><td class="num">${r.balance != null ? nf(r.balance, 2) + ' ₽' : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}`;
 }
 /** проба адреса Steam сессией хаба: статус, размер и куски текста вокруг искомых слов (для изучения страниц площадки) */
 async function hubProbe(login, url, find = [], opt = {}) {
@@ -3271,6 +3359,9 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
+      else if (u.pathname === '/api/seller/set') { const st = sellerCfg(); if (typeof body.on === 'boolean') st.on = body.on; if (body.everyMin >= 3) st.everyMin = Math.min(240, Number(body.everyMin)); if (body.minRub > 0) st.minRub = Number(body.minRub); if (body.undercutRub >= 0) st.undercutRub = Number(body.undercutRub); if (Array.isArray(body.appids)) st.appids = body.appids.map(Number).filter(Boolean); saveExit(); out = { ...st }; }
+      else if (u.pathname === '/api/seller/run') { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; }
+      else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
       else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2, { relist: !!body.relist, undercutRub: Number(body.undercutRub) || 0 });
       else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await farm.login(a0, hubOpts()); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { farm.closeSession(s0); } } }

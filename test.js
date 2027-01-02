@@ -39,3 +39,17 @@ test('всё, что app.js вызывает из steamops, действител
   const missing = [...used].filter((n) => typeof ops[n] !== 'function');
   assert.deepStrictEqual(missing, []);
 });
+
+test('умный продавец: решение по одному названию', () => {
+  const rule = { undercut: 1, floor: 200, maxTries: 3 };
+  assert.deepStrictEqual(ops.sellerDecision(null, null, rule), { act: 'hold' });                                   // цены нет — ничего не делаем
+  assert.deepStrictEqual(ops.sellerDecision(312, null, rule), { act: 'list', price: 311 });                        // своих лотов нет — встаём на копейку ниже
+  assert.deepStrictEqual(ops.sellerDecision(311, { price: 311, ids: ['1'] }, rule), { act: 'hold' });              // мы самые дешёвые
+  assert.deepStrictEqual(ops.sellerDecision(305, { price: 311, ids: ['1'] }, rule), { act: 'relist', price: 304 }); // перебили
+  assert.deepStrictEqual(ops.sellerDecision(330, { price: 311, ids: ['1'] }, rule), { act: 'sold' });              // наших лотов по нашей цене уже нет
+  assert.deepStrictEqual(ops.sellerDecision(190, { price: 200, ids: ['1'] }, rule), { act: 'floor' });             // перебили ниже пола — за ними не идём
+  assert.deepStrictEqual(ops.sellerDecision(200, { price: 201, ids: ['1'] }, rule), { act: 'relist', price: 200 }); // до пола опуститься можно
+  assert.deepStrictEqual(ops.sellerDecision(150, null, rule), { act: 'list', price: 200 });                        // рынок ниже пола — ставим по полу
+  assert.deepStrictEqual(ops.sellerDecision(305, { price: 311, ids: ['1'], tries: 3 }, rule), { act: 'floor' });   // лимит перевыставлений
+  assert.deepStrictEqual(ops.sellerDecision(305, { price: 311, ids: ['1'], done: true }, rule), { act: 'list', price: 304 });
+});

@@ -120,6 +120,57 @@ async function sellItem(s, acc, assetid, receive) {
   return { needsConfirmation: !!(j.requires_confirmation || j.needs_mobile_confirmation) };
 }
 
+const confQuery = (s, acc, tag) => {
+  const time = Math.floor(Date.now() / 1000);
+  return new URLSearchParams({ p: SteamTotp.getDeviceID(s.steamid), a: s.steamid, k: SteamTotp.getConfirmationKey(acc.identity_secret, time, tag), t: String(time), m: 'react', tag }).toString();
+};
+/** список ожидающих мобильных подтверждений: [{id, nonce, type, creator_id, ...}]; type 3 — лот площадки, creator_id — номер лота */
+async function confList(s, acc) {
+  if (!acc.identity_secret) throw new Error('нет identity_secret в maFile — подтвердить нечем');
+  const r = await httpRequest('https://steamcommunity.com/mobileconf/getlist?' + confQuery(s, acc, 'list'), { cookie: s.cookie, proxy: acc.proxy });
+  const j = tryJson(r.body);
+  if (!j || !j.success) throw new Error('подтверждения: список не получен' + (j && j.message ? ' — ' + j.message : ''));
+  return j.conf || [];
+}
+async function confAccept(s, acc, c) {
+  const a = await httpRequest(`https://steamcommunity.com/mobileconf/ajaxop?op=allow&${confQuery(s, acc, 'accept')}&cid=${c.id}&ck=${c.nonce}`, { cookie: s.cookie, proxy: acc.proxy });
+  const aj = tryJson(a.body);
+  return !!(aj && aj.success);
+}
+/**
+ * Выставить несколько одинаковых карточек по одной цене и вернуть номера получившихся лотов.
+ * Номер лота Steam при выставлении не сообщает, но он есть в подтверждении: выставляем одно название за раз,
+ * и все новые подтверждения «лот площадки» — это наши лоты. Возвращает {listed, ids, confirmed}.
+ */
+async function sellSame(s, acc, cards, receive) {
+  const before = new Set((await confList(s, acc).catch(() => [])).map((c) => String(c.id)));
+  let listed = 0, need = false;
+  for (const c of cards) { const r = await sellItem(s, acc, c.assetid, receive); listed++; need = need || r.needsConfirmation; await sleep(1200); }
+  const ids = []; let confirmed = 0;
+  if (need) {
+    for (let round = 0; round < 3 && confirmed < listed; round++) {
+      await sleep(1800);
+      const fresh = (await confList(s, acc)).filter((c) => !before.has(String(c.id)) && Number(c.type) === 3);
+      if (!fresh.length) continue;
+      for (const c of fresh) { before.add(String(c.id)); if (c.creator_id) ids.push(String(c.creator_id)); if (await confAccept(s, acc, c)) confirmed++; await sleep(350); }
+    }
+  }
+  return { listed, ids, confirmed };
+}
+/**
+ * Решение «умного продавца» по одному названию. low — самый дешёвый лот на площадке, lot — наша запись {price, ids, tries}.
+ * Все цены — цена покупателя в минимальных единицах. Возвращает {act: 'hold'|'sold'|'floor'|'relist'|'list', price}.
+ */
+function sellerDecision(low, lot, { undercut = 1, floor = 200, maxTries = 6 } = {}) {
+  if (low == null) return { act: 'hold' };
+  const target = Math.max(low - undercut, floor);
+  if (!lot || !lot.ids || !lot.ids.length || lot.done) return { act: 'list', price: target };
+  if (low > lot.price) return { act: 'sold' };                       // наших лотов по нашей цене на площадке уже нет — ушли
+  if (low === lot.price) return { act: 'hold' };                     // мы в числе самых дешёвых
+  if (target >= lot.price) return { act: 'floor' };                  // нас перебили, но ниже пола не идём
+  if ((lot.tries || 0) >= maxTries) return { act: 'floor' };         // слишком много перевыставлений — не гонимся вниз
+  return { act: 'relist', price: target };
+}
 /** Подтвердить все ожидающие мобильные подтверждения (листинги площадки и обмены) */
 async function confirmAll(s, acc) {
   if (!acc.identity_secret) throw new Error('нет identity_secret в maFile — подтвердить нечем');
@@ -628,4 +679,4 @@ async function dayVolume(s, acc, appid, hash, currencyId) {
   if (!j || !j.success) return null;
   return { volume: Number(String(j.volume || '0').replace(/\D/g, '')) || 0, low: parsePrice(j.lowest_price), median: parsePrice(j.median_price) };
 }
-module.exports = { myListings, removeListing, profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ackTrade, getPrivacy, openInventory, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
+module.exports = { confList, confAccept, sellSame, sellerDecision, lowestPrice, sellerGets, buyerPays, myListings, removeListing, profileRequest, consumePlaytime, itemDefs, incomingOffers, countSets, ackTrade, getPrivacy, openInventory, ownTradeUrl, sendItems, getCommunityItems, buyCommodity, craftBadge, grindIntoGems, badgeLevel, marketSearch, gameCards, itemQuote, priceHistory, parseHistory, dayVolume, webLoginTransfer, marketAccess, lastVolume, parsePrice, buyerPays, sellerGets, parseInventory, getCards, lowestPrice, sellItem, confirmAll, sellCards, measure, liquidity, activeListingsCount, parseTradeUrl, sendCards, acceptOffer, buyPackage };
