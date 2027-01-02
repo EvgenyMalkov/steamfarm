@@ -2372,6 +2372,24 @@ async function hubInfo(login, opts = {}) {
     return out;
   } finally { farm.closeSession(s); }
 }
+/** проба адреса Steam сессией хаба: статус, размер и куски текста вокруг искомых слов (для изучения страниц площадки) */
+async function hubProbe(login, url, find = [], opt = {}) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  if (!/^https:\/\/(steamcommunity\.com|store\.steampowered\.com|api\.steampowered\.com)\//.test(url)) return { error: 'только адреса Steam' };
+  const s = await farm.login(acc, hubOpts());
+  try {
+    const r = await farm.httpRequest(url, { cookie: s.cookie, proxy: acc.proxy, timeout: 30000, headers: opt.headers || {}, ...(opt.form ? { form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1], ...opt.form } } : {}) });
+    const body = String(r.body || ''), out = { status: r.status, bytes: body.length, found: {} };
+    for (const f of find.slice(0, 8)) {
+      const hits = []; let i = -1, n = 0;
+      while ((i = body.indexOf(f, i + 1)) >= 0) { n++; if (hits.length < (opt.max || 2)) hits.push(body.slice(Math.max(0, i - (opt.before || 60)), i + (opt.after || 240))); }
+      out.found[f] = { n, hits };
+    }
+    if (opt.head) out.head = body.slice(0, opt.head);
+    return out;
+  } finally { farm.closeSession(s); }
+}
 /** продать карточки хаба на площадке по цене самого дешёвого лота (не ниже minRub); appids пуст — все карточки. keepSets — не трогать столько полных наборов NukGames */
 async function hubSell(login, appids = [], minRub = 2) {
   const acc = accounts.find((a) => a.login === login);
@@ -3240,6 +3258,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
+      else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
       else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2);
       else if (u.pathname === '/api/hub/market') out = await hubMarket(String(body.login || ''));
       else if (u.pathname === '/api/hub/buy') out = await hubBuy(String(body.login || ''), Number(body.appid) || 753, String(body.hash || ''), Number(body.maxRub) || 0, Number(body.qty) || 1);
