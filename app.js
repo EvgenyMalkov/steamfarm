@@ -2616,6 +2616,7 @@ async function sellerRound(opt = {}) {
       let r;
       try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) {
         round.note = String(e.message || e).slice(0, 120);
+        if (/пауза после отказа Steam|лимит \d+ в час/.test(round.note)) break;      // предохранитель уже держит паузу — круг заканчиваем
         if (/429/.test(round.note)) { const m = exitState.market || (exitState.market = { open: null, at: 0, since: 0, checks: 0 }); if (m.open !== false) { m.open = false; m.since = Date.now(); } m.at = Date.now(); st.refused = Math.min(6, (st.refused || 0) + 1); const hrs = Math.min(12, 2 ** (st.refused - 1)); st.pauseUntil = Date.now() + hrs * 3600000; round.note += ` — Steam просит подождать, продавец на паузе на ${hrs} ч`; break; }      // отказ за отказом — ждём всё дольше: 1, 2, 4, 8, 12 часов      // дальше стучаться бессмысленно и вредно
         continue;      // одно название не удалось — остальные продолжаем
       }
@@ -2661,7 +2662,7 @@ async function marketProbe() {
   try {
     const w = farm.savedWeb(acc, 20);
     if (w) s = { cookie: w.cookie, steamid: w.steamid }; else { if (sellerBusy) return { skipped: true }; s = await farm.login(acc, hubOpts()); own = true; }
-    const r = await farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy, timeout: 20000, tries: 1,
+    const r = await farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy, timeout: 20000, tries: 1, probe: true,
       form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1] || '', appid: 753, contextid: 6, assetid: '1', amount: 1, price: 234 },
       headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
     const open = r.status === 200 && /success/.test(r.body || '') ? true : r.status === 429 ? false : null;      // null — ответ непонятный (сессия слетела, сеть), состояние не меняем
@@ -2686,6 +2687,7 @@ function sellerBlock() {
   return `<h4 style="margin:16px 0 6px">Умный продавец ${st.on ? badge('включён', 'ok') : badge('выключен', 'warn')} ${sellerBusy ? badge('идёт круг', 'warn') : ''}</h4>
 <p class="mut" style="margin:0 0 8px">Держит лоты хаба первыми в очереди: раз в ${nf(st.everyMin)} мин проверяет цены и, если перебили, ставит заново на ${nf(st.undercutRub, 2)} ₽ дешевле, но не ниже ${nf(st.minRub, 2)} ₽. Лотов на площадке: ${nf(open)}, ушло: ${nf(sold)}.</p>
 ${(() => { const m = exitState.market || {}; return m.at ? `<p style="margin:0 0 8px">${m.open === false ? badge('Steam отклоняет выставление от программы', 'bad') : m.open ? badge('Steam принимает выставление', 'ok') : badge('состояние площадки неизвестно', 'warn')} <span class="mut">${m.since ? 'с ' + when(m.since) + ' · ' : ''}проверено ${when(m.at)}, проверка каждые полчаса безвредным запросом${st.pauseUntil > Date.now() ? ' · продавец на паузе до ' + when(st.pauseUntil) : ''}</span></p>` : ''; })()}
+${(() => { const g = farm.guardState(), names = { sell: 'выставление', unlist: 'снятие лотов', buy: 'покупка', trade: 'обмены' }, p = Object.entries(g.paused); return `<p class="mut" style="margin:0 0 8px">Предохранители: лот не чаще раза в 6–8 с и не больше 90 в час на аккаунт, снятие — раз в 3 с, подтверждения — раз в 10 с, инвентарь — раз в 4 с. ${p.length ? `<span class="warn">Сейчас на паузе после отказа Steam: ${p.map(([k, t]) => `${names[k] || k} до ${when(t)}`).join(', ')}.</span>` : 'Сейчас пауз нет.'}</p>`; })()}
 <form class="form" style="margin:0" onsubmit="post('/api/seller/set',{on:this.on.checked,everyMin:+this.e.value,minRub:+this.m.value,appids:this.a.value.split(/[ ,]+/).filter(Boolean).map(Number)});return false">
 ${field('Включён', `<input name="on" type="checkbox" ${st.on ? 'checked' : ''}>`)}${field('Круг, мин', `<input name="e" type="number" min="3" max="240" value="${st.everyMin}" style="width:70px">`)}${field('Пол цены, ₽', `<input name="m" type="number" step="0.01" min="0.1" value="${st.minRub}" style="width:80px">`)}${field('Игры (appid через запятую)', `<input name="a" value="${esc((st.appids || []).join(', '))}" style="width:220px">`)}<button>Сохранить</button></form>
 ${logs.length ? `<div class="wrap" style="margin-top:8px"><table><thead><tr><th>Круг</th><th class="num">Проверено</th><th class="num">Стоят первыми</th><th class="num">Перевыставлено</th><th class="num">Ушло</th><th class="num">На полу</th><th class="num">Лотов осталось</th><th class="num">Баланс хаба</th></tr></thead><tbody>

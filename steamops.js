@@ -131,9 +131,7 @@ const confLast = new Map();      // когда у аккаунта послед�
 async function confList(s, acc) {
   if (!acc.identity_secret) throw new Error('нет identity_secret в maFile — подтвердить нечем');
   // Как в ASF (ConfirmationsLimiterDelay): между двумя запросами списка подтверждений одного аккаунта — не меньше 10 секунд, иначе Steam перестаёт его отдавать.
-  const gap = 10000 - (Date.now() - (confLast.get(s.steamid) || 0));
-  if (gap > 0) await sleep(gap);
-  confLast.set(s.steamid, Date.now());
+
   const r = await httpRequest('https://steamcommunity.com/mobileconf/getlist?' + confQuery(s, acc, 'list'), { cookie: s.cookie, proxy: acc.proxy });
   const j = tryJson(r.body);
   if (!j || !j.success) throw new Error('подтверждения: список не получен' + (j && j.message ? ' — ' + j.message : ''));
@@ -153,7 +151,7 @@ async function sellSame(s, acc, cards, receive, known = null) {
   // known — номера подтверждений, уже виденных в этом круге: список подтверждений Steam отдаёт неохотно, лишний раз его не спрашиваем
   const before = known || new Set((await confList(s, acc).catch(() => [])).map((c) => String(c.id)));
   let listed = 0, need = false;
-  for (const c of cards) { const r = await sellItem(s, acc, c.assetid, receive); listed++; need = need || r.needsConfirmation; await sleep(1200); }
+  for (const c of cards) { const r = await sellItem(s, acc, c.assetid, receive); listed++; need = need || r.needsConfirmation; }      // шаг между лотами держит общий предохранитель
   const ids = []; let confirmed = 0;
   if (need) {
     for (let round = 0; round < 4 && confirmed < listed; round++) {

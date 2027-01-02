@@ -94,7 +94,56 @@ function noteNet(proxy, ok, ms, err) {
   net.byProxy.set(proxy, p);
 }
 /** Запрос с повтором: чтение (GET/HEAD) при обрыве или таймауте повторяется ещё раз — прокси моргают. Запросы с телом (покупка, обмен) не повторяются никогда. */
+// ---------- предохранители ----------
+// Steam режет тех, кто стучится часто. Каждый вид запроса к Steam идёт не чаще заданного шага на один аккаунт, с небольшим случайным разбросом.
+// Получили отказ 429 на действии с площадкой — этот вид действий встаёт на паузу для всех аккаунтов, и никто не долбится.
+// Шаги взяты из ASF (подтверждения 10 с, инвентарь 4 с, обычные запросы 0,3 с) и из опыта площадки (около 12 лотов в минуту — потолок).
+const GUARDS = [
+  { kind: 'sell', re: /\/market\/sellitem/, gap: 6000, jitter: 2500, perHour: 90, breaker: 30 * 60000 },
+  { kind: 'unlist', re: /\/market\/removelisting/, gap: 3000, jitter: 1500, perHour: 150, breaker: 30 * 60000 },
+  { kind: 'buy', re: /\/market\/(createbuyorder|cancelbuyorder|buylisting)/, gap: 4000, jitter: 1500, perHour: 60, breaker: 30 * 60000 },
+  { kind: 'conf', re: /\/mobileconf\/getlist/, gap: 10000, jitter: 1000, perHour: 0, breaker: 0 },
+  { kind: 'trade', re: /\/tradeoffer\/new\/send/, gap: 5000, jitter: 2000, perHour: 60, breaker: 20 * 60000 },
+  { kind: 'inv', re: /\/inventory\//, gap: 4000, jitter: 500, perHour: 0, breaker: 0 },
+  { kind: 'web', re: /^https:\/\/(steamcommunity\.com|store\.steampowered\.com)\//, gap: 300, jitter: 0, perHour: 0, breaker: 0 },
+];
+const guard = { last: new Map(), hour: new Map(), open: new Map(), trips: [] };      // open: вид → до какого времени пауза
+const guardKind = (url) => GUARDS.find((g) => g.re.test(url)) || null;
+const guardWho = (opts) => { const m = /steamLoginSecure=(\d{17})/.exec(opts.cookie || ''); return m ? m[1] : 'p:' + (opts.proxy || 'direct'); };
+/** решение предохранителя без ожидания (для проверок): {wait, error} */
+function guardCheck(url, opts = {}, now = Date.now()) {
+  const g = guardKind(url);
+  if (!g || opts.noGuard) return { wait: 0 };
+  const until = guard.open.get(g.kind) || 0;
+  if (g.breaker && now < until && !opts.probe) return { error: `пауза после отказа Steam (${g.kind}) до ${new Date(until).toTimeString().slice(0, 5)}` };
+  const key = g.kind + '|' + guardWho(opts);
+  if (g.perHour) { const h = (guard.hour.get(key) || []).filter((t) => now - t < 3600000); guard.hour.set(key, h); if (h.length >= g.perHour && !opts.probe) return { error: `лимит ${g.perHour} в час на аккаунт (${g.kind}) исчерпан` }; }
+  return { wait: Math.max(0, (guard.last.get(key) || 0) + g.gap - now), g, key };
+}
+async function guardBefore(url, opts) {
+  const c = guardCheck(url, opts);
+  if (c.error) throw new Error(c.error);
+  if (!c.g) return;
+  const at = Date.now() + c.wait + (c.g.jitter ? Math.floor(Math.random() * c.g.jitter) : 0);
+  guard.last.set(c.key, at);      // место в очереди занимаем сразу, чтобы параллельные запросы встали друг за другом
+  if (c.g.perHour) guard.hour.get(c.key).push(at);
+  if (at > Date.now()) await sleep(at - Date.now());
+}
+function guardAfter(url, opts, status) {
+  const g = guardKind(url);
+  if (!g || !g.breaker || opts.noGuard) return;
+  if (status === 429) { guard.open.set(g.kind, Date.now() + g.breaker); guard.trips.push({ at: Date.now(), kind: g.kind }); if (guard.trips.length > 100) guard.trips.shift(); }
+  else if (status === 200 && opts.probe) guard.open.delete(g.kind);      // дозор увидел, что Steam снова принимает
+}
+const guardState = () => ({ paused: Object.fromEntries([...guard.open].filter(([, t]) => t > Date.now())), trips: guard.trips.slice(-10) });
+
 async function httpRequest(url, opts = {}) {
+  await guardBefore(url, opts);
+  const r = await httpRequestRaw(url, opts);
+  guardAfter(url, opts, r.status);
+  return r;
+}
+async function httpRequestRaw(url, opts = {}) {
   const tries = opts.form ? 1 : Math.max(1, opts.tries || 2);
   for (let i = 0; ; i++) {
     const t0 = Date.now();
@@ -396,4 +445,4 @@ async function farmAccount(acc, opts) {
   try { return await farmSession(s, acc, opts); } finally { closeSession(s); }
 }
 
-module.exports = { net, traffic, wire, wireTotal, savedWeb, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };
+module.exports = { guardCheck, guardState, guardKind, net, traffic, wire, wireTotal, savedWeb, fetchGameDrops, farmAccount, farmSession, closeSession, fetchDrops, parseBadges, login, httpGet, httpRequest, sleep, eres };

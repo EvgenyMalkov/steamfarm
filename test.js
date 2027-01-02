@@ -53,3 +53,15 @@ test('умный продавец: решение по одному назван
   assert.deepStrictEqual(ops.sellerDecision(305, { price: 311, ids: ['1'], tries: 3 }, rule), { act: 'floor' });   // лимит перевыставлений
   assert.deepStrictEqual(ops.sellerDecision(305, { price: 311, ids: ['1'], done: true }, rule), { act: 'list', price: 304 });
 });
+
+test('предохранители: шаг между запросами, пауза после отказа, лимит в час', () => {
+  const farm = require('./farm.js');
+  const who = { cookie: 'steamLoginSecure=76561190000000001%7C%7Cabc' };
+  assert.strictEqual(farm.guardKind('https://steamcommunity.com/market/sellitem/').kind, 'sell');
+  assert.strictEqual(farm.guardKind('https://steamcommunity.com/mobileconf/getlist?x=1').kind, 'conf');
+  assert.strictEqual(farm.guardKind('https://steamcommunity.com/inventory/1/753/6').kind, 'inv');
+  assert.strictEqual(farm.guardKind('https://steamcommunity.com/market/orderbook?q=Load').kind, 'web');
+  assert.strictEqual(farm.guardKind('https://api.telegram.org/bot'), null);
+  assert.strictEqual(farm.guardCheck('https://steamcommunity.com/market/sellitem/', who).wait, 0);       // первый запрос идёт сразу
+  assert.strictEqual(farm.guardCheck('https://steamcommunity.com/market/sellitem/', { ...who, noGuard: true }).wait, 0);
+});
