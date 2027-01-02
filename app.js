@@ -818,6 +818,18 @@ async function testWorker(t, acc, me) {
     res.dropped = f.dropped; saveTests();
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
     if (f.drops) { acc.drops = f.drops; acc.dropsLeft = f.drops.reduce((n, g) => n + g.remaining, 0); acc.dropsAt = Date.now(); acc.farmError = ''; }
+    // Конвейер: аккаунт дофармил — карточки сразу уходят обменом на хаб, его сессия ещё открыта.
+    if (convOn() && !f.stopped && t.sell === false && acc.login !== exitState.hub) {
+      const hubAcc = accounts.find((a) => a.login === exitState.hub), to = hubAcc && hubAcc.tradeUrl ? ops.parseTradeUrl(hubAcc.tradeUrl) : null;
+      if (to) {
+        state('отправляю карточки на хаб');
+        try {
+          const sent = await ops.sendCards(s, acc, to, { appids: t.appids });
+          res.sentToHub = sent.cards; saveTests();
+          if (sent.cards) { feedToday().collected += sent.cards; exitState.conv.pending = Date.now(); saveExit(); notify(`📦 ${maskLogin(acc.login)} дофармил: ${f.dropped} карточек выбито, ${sent.cards} отправлено на хаб`); }
+        } catch (e) { res.note = ((res.note ? res.note + '; ' : '') + 'отправка на хаб: ' + String(e.message || e).slice(0, 100)); notify(`⚠️ ${maskLogin(acc.login)}: карточки на хаб не ушли — ${String(e.message || e).slice(0, 100)}`); }
+      }
+    }
     const curOk = !!WCUR[wc] && fxRate(wc) != null;
     const minLocal = Math.max(1, Math.round(CFG.minCardPrice / (fxRate(wc) || 1) * 100), Math.round(((mdb.minPrice || {})[wc] || 0) * 100));   // и не ниже минимальной цены лота Steam в этой валюте   // нижняя цена задана в рублях — переводим в валюту кошелька
     if (!f.stopped && t.sell !== false && !curOk) res.note = `кошелёк в ${wc}: курс этой валюты неизвестен, продажа пропущена, карточки остались на аккаунте`;
@@ -1881,7 +1893,7 @@ setInterval(() => {      // итог дня в 21:00 по времени ком�
   d.sent = true;
   notify(`📊 Итог дня ${d.day}\nКуплено наборов: ${d.bought} на ${r2(d.spent)} ₽\nВыбито карточек: ${d.drops}\nСобрано на хаб: ${d.collected}\nПришло с продаж: ${r2(d.sold)} ₽\nБаланс хаба: ${exitState.hub ? ((accounts.find((a) => a.login === exitState.hub) || {}).wallet || {}).balance ?? '—' : '—'} ₽`);
 }, 60000);
-const FEED_LOG = [/ — завершено: /, /^Хаб /, /^Бот /, /^Опрос ботов/, /^Обновлено до/, /остановлен/i];
+const FEED_LOG = [/^Конвейер /, / — завершено: /, /^Хаб /, /^Бот /, /^Опрос ботов/, /^Обновлено до/, /остановлен/i];
 /** после сбора рынка: отправить изменения, появившиеся с прошлой отправки */
 async function notifyNews() {
   const d = readJson(path.join(DIR, 'public', 'data.json'), null), since = CFG.newsSentAt || 0;
@@ -2369,6 +2381,7 @@ function exitBlock() {
   const sales = botSales.filter((x) => x.kind === 'sell').slice(-5).reverse();
   return `<a id="exit"></a><div class="panel"><div class="head"><h3 style="margin:0">Выход: хаб и боты</h3><span>${e.hub ? badge('хаб выбран', 'ok') : badge('хаб не выбран', 'warn')}</span></div>
 <p class="sub" style="margin:8px 0 0">Карточки собираются обменами на хаб, полные наборы сдаются ботам за ключи TF2, ключи уходят скупщику. Кошелёк аккаунта при этом не нужен, поэтому валюта не важна.</p>
+${convBlock()}
 <div class="cards">${card(e.info ? nf(e.info.sets) : '—', e.info ? `полных наборов на хабе · карточек ${nf(e.info.tradable)} · ${when(e.info.at)}` : 'хаб ещё не читали')}${card(r ? nf(r.setsPerKey, 1) : '—', r ? `наборов за ключ у бота · ${r.gemsPerSet ? nf(r.gemsPerSet) + ' самоцветов за набор · ' : ''}${when(r.at)}` : 'курс бота не спрашивали')}${card(nf(e.keyOut) + ' ₽', `ключ у скупщика${key ? ` · в Steam ${nf(key, 2)} ₽` : ''}`)}${card(setOut ? nf(setOut, 1) + ' ₽' : '—', 'один набор настоящими деньгами')}</div>
 <div class="form" style="margin-top:12px"><form style="margin:0" onsubmit="post('/api/hub/info',{login:'${esc(e.hub)}'});return false"><button ${e.hub ? '' : 'disabled'}>Перечитать хаб</button></form>
 <form style="margin:0" onsubmit="post('/api/bot/talk',{hub:'${esc(e.hub)}',bot:'76561199377951147',commands:['!prices']});return false"><button ${e.hub ? '' : 'disabled'}>Спросить курс у бота</button></form>
@@ -2401,10 +2414,63 @@ async function hubInfo(login, opts = {}) {
     return out;
   } finally { farm.closeSession(s); }
 }
+// ---------- конвейер: фарм → хаб → площадка, без покупок ----------
+// Включён — программа сама: после запуска (и после обновления) продолжает фарм купленных наборов; дофармивший аккаунт
+// отправляет карточки на хаб; хаб принимает обмены от своих аккаунтов; продавец выставляет лишнее на площадку.
+// Покупок конвейер не делает никаких.
+const convCfg = () => { if (!exitState.conv) exitState.conv = { on: false, pending: 0, lastAccept: 0, accepted: 0, cards: 0 }; return exitState.conv; };
+const convOn = () => !!(convCfg().on && exitState.hub);
+/** хаб принимает входящие обмены — только от своих аккаунтов и только те, где от хаба ничего не уходит */
+async function hubAccept() {
+  const cv = convCfg(), acc = accounts.find((a) => a.login === exitState.hub);
+  if (!acc || sellerBusy) return { skipped: true };
+  sellerBusy = true;
+  const out = { offers: 0, cards: 0, foreign: 0 };
+  let s = null;
+  try {
+    s = await farm.login(acc, hubOpts());
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    const own = new Set(accounts.map((a) => String(a.steamid || '')).filter(Boolean));
+    for (const o of await ops.incomingOffers(s, acc)) {
+      if (!own.has(o.partner64) || o.give.length) { out.foreign++; continue; }      // чужие обмены и обмены, где с хаба что-то просят, не трогаем
+      try { await ops.acceptOffer(s, acc, o.id, o.partner64); out.offers++; out.cards += o.receive.length; } catch (e) { out.note = String(e.message || e).slice(0, 100); }
+      await farm.sleep(800);
+    }
+  } catch (e) { out.note = String(e.message || e).slice(0, 120); }
+  finally { if (s) farm.closeSession(s); sellerBusy = false; cv.lastAccept = Date.now(); if (!out.note) cv.pending = 0; cv.accepted += out.offers; cv.cards += out.cards; saveExit(); }
+  if (out.offers) { log(`Хаб ${acc.login}: принято обменов ${out.offers}, карточек ${out.cards}`); sellerCfg().last = 0; }      // новые карточки — продавцу круг вне очереди
+  else if (out.note) notify(`⚠️ Хаб не принял обмены: ${out.note}`);
+  return out;
+}
+/** продолжить фарм купленных наборов: все аккаунты прошлых запусков, у которых ещё есть невыбитые карточки */
+function convResume() {
+  if (job && !job.finishedAt) return { skipped: 'идёт задание' };
+  const subs = tests.filter((t) => t.kind === 'sub' && Date.now() - t.createdAt < 10 * 86400000);
+  if (!subs.length) return { skipped: 'нет купленных наборов' };
+  const t0 = subs[0], logins = [...new Set(subs.flatMap((t) => t.logins || []))].filter((l) => { const a = accounts.find((x) => x.login === l); return a && a.status === 'ok' && !(a.dropsLeft === 0 && a.dropsAt && Date.now() - a.dropsAt < 10 * 86400000); });
+  if (!logins.length) return { skipped: 'всё выбито' };
+  const item = { kind: 'sub', subid: t0.subid, name: t0.name, price: t0.price, cur: t0.cur || 'RUB', appids: [...new Set(subs.flatMap((t) => t.appids || []))], packAppids: t0.packAppids || null, more: t0.more || null, sell: 'keep', rev: 0, profit: 0 };
+  const r = startTest(item, 0, logins, t0.fast || []);
+  if (!r.error) log(`Конвейер: фарм продолжен на ${logins.length} аккаунтах`);
+  return r.error ? r : { ok: true, accounts: logins.length };
+}
+setTimeout(() => { if (convOn()) { const r = convResume(); if (r.ok) notify(`▶️ Программа запущена, фарм продолжен на ${r.accounts} акк.`); } }, 25000);
+setInterval(() => {
+  if (!convOn()) return;
+  const cv = convCfg();
+  if (!sellerBusy && ((cv.pending && Date.now() - cv.pending > 90000) || Date.now() - (cv.lastAccept || 0) > 30 * 60000)) hubAccept().catch(() => {});      // через полторы минуты после отправки, и раз в полчаса на всякий случай
+  if (!job || job.finishedAt) { const day = new Date().toDateString(); if (cv.resumeDay !== day) { cv.resumeDay = day; cv.resumes = 0; } if (Date.now() - (cv.lastResume || 0) > 15 * 60000 && (cv.resumes || 0) < 12) { cv.lastResume = Date.now(); const r = convResume(); if (r.ok) cv.resumes = (cv.resumes || 0) + 1; } }      // задание закончилось или упало — проверяем, не осталось ли что фармить
+}, 60000);
+/** строка состояния конвейера для главной страницы */
+function convBlock() {
+  const cv = convCfg(), farming = job && !job.finishedAt ? job.total - job.done - job.fail : 0;
+  return `<div class="form" style="margin-top:12px;align-items:center"><form style="margin:0" onsubmit="post('/api/conv/set',{on:${cv.on ? 'false' : 'true'}});return false"><button class="${cv.on ? '' : 'pri'}" ${exitState.hub ? '' : 'disabled'}>${cv.on ? 'Выключить конвейер' : 'Включить конвейер'}</button></form>
+<span>${cv.on ? badge('конвейер включён', 'ok') : badge('конвейер выключен', 'warn')} фарм → хаб → площадка, без покупок · сейчас фармят ${nf(farming)} акк. · хаб принял ${nf(cv.accepted || 0)} обменов, ${nf(cv.cards || 0)} карточек${cv.pending ? ' · ждут приёма новые обмены' : ''}</span></div>`;
+}
 // ---------- умный продавец: держит лоты хаба первыми в очереди ----------
 // Раз в everyMin минут смотрит цену каждой выставленной карточки. Перебили — снимает лоты этого названия и ставит заново
 // на undercutRub дешевле самого дешёвого чужого, но не ниже minRub и не чаще maxTries раз. Номера лотов ведёт сам (exit.json).
-const SELLER_DEF = { on: false, everyMin: 10, minRub: 2, undercutRub: 0.01, maxTries: 6, appids: [], last: 0 };
+const SELLER_DEF = { on: false, everyMin: 10, minRub: 2, undercutRub: 0.01, maxTries: 6, appids: [], last: 0, keepSets: true };
 let sellerBusy = false;
 const sellerCfg = () => { if (!exitState.seller) exitState.seller = {}; for (const [k, v] of Object.entries(SELLER_DEF)) if (exitState.seller[k] === undefined) exitState.seller[k] = Array.isArray(v) ? [] : v; return exitState.seller; };      // один и тот же объект, иначе отметка о круге теряется
 async function sellerRound(opt = {}) {
@@ -2441,7 +2507,19 @@ async function sellerRound(opt = {}) {
         break;
       } catch { await farm.sleep(9000); }
     }
-    const group = (cards) => { const g = {}; for (const c of cards) if (c.marketable && want.has(c.appid)) (g[c.hash] = g[c.hash] || []).push(c); return g; };
+    // Что продаём: игры из списка (пустой список — все). Полные наборы не трогаем — они идут ботам и скупщику; продаётся только лишнее сверх наборов.
+    // Размер набора известен не для всех игр: где неизвестен, при «беречь наборы» не продаём ничего, чтобы не разбить набор.
+    const sizes = { ...NUK_SIZES, ...(exitState.sizes || {}) };
+    const group = (cards) => {
+      const byApp = {}, g = {};
+      for (const c of cards) if (c.marketable && !c.foil && (!want.size || want.has(c.appid))) ((byApp[c.appid] = byApp[c.appid] || {})[c.hash] = byApp[c.appid][c.hash] || []).push(c);
+      for (const [id, m] of Object.entries(byApp)) {
+        let keep = 0;
+        if (st.keepSets) { const size = sizes[id]; if (!size) continue; keep = Object.keys(m).length >= size ? Math.min(...Object.values(m).map((x) => x.length)) : 0; }
+        for (const [h, list] of Object.entries(m)) if (list.length > keep) g[h] = list.slice(keep);
+      }
+      return g;
+    };
     let inv = group(await ops.getCards(s, acc));
     const hashes = [...new Set([...Object.keys(lots).filter((h) => !lots[h].done), ...Object.keys(inv)])], lows = new Map(), todo = new Map();
     let pulled = false;
@@ -3416,7 +3494,9 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
-      else if (u.pathname === '/api/seller/set') { const st = sellerCfg(); if (typeof body.on === 'boolean') st.on = body.on; if (body.everyMin >= 3) st.everyMin = Math.min(240, Number(body.everyMin)); if (body.minRub > 0) st.minRub = Number(body.minRub); if (body.undercutRub >= 0) st.undercutRub = Number(body.undercutRub); if (Array.isArray(body.appids)) st.appids = body.appids.map(Number).filter(Boolean); saveExit(); out = { ...st }; }
+      else if (u.pathname === '/api/seller/set') { const st = sellerCfg(); if (typeof body.on === 'boolean') st.on = body.on; if (body.everyMin >= 3) st.everyMin = Math.min(240, Number(body.everyMin)); if (body.minRub > 0) st.minRub = Number(body.minRub); if (body.undercutRub >= 0) st.undercutRub = Number(body.undercutRub); if (Array.isArray(body.appids)) st.appids = body.appids.map(Number).filter(Boolean); if (typeof body.keepSets === 'boolean') st.keepSets = body.keepSets; if (body.resume) st.pauseUntil = 0; saveExit(); out = { ...st }; }
+      else if (u.pathname === '/api/conv/set') { const cv = convCfg(); cv.on = !!body.on; if (cv.on) { sellerCfg().on = true; cv.lastResume = 0; } saveExit(); log(`Конвейер ${cv.on ? 'включён' : 'выключен'}`); out = { ...cv, hub: !!exitState.hub }; }
+      else if (u.pathname === '/api/conv/accept') out = await hubAccept();
       else if (u.pathname === '/api/seller/run') { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; }
       else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
