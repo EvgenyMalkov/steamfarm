@@ -1893,7 +1893,7 @@ setInterval(() => {      // итог дня в 21:00 по времени ком�
   d.sent = true;
   notify(`📊 Итог дня ${d.day}\nКуплено наборов: ${d.bought} на ${r2(d.spent)} ₽\nВыбито карточек: ${d.drops}\nСобрано на хаб: ${d.collected}\nПришло с продаж: ${r2(d.sold)} ₽\nБаланс хаба: ${exitState.hub ? ((accounts.find((a) => a.login === exitState.hub) || {}).wallet || {}).balance ?? '—' : '—'} ₽`);
 }, 60000);
-const FEED_LOG = [/^Конвейер /, / — завершено: /, /^Хаб /, /^Бот /, /^Опрос ботов/, /^Обновлено до/, /остановлен/i];
+const FEED_LOG = [/^Площадка: /, /^Конвейер /, / — завершено: /, /^Хаб /, /^Бот /, /^Опрос ботов/, /^Обновлено до/, /остановлен/i];
 /** после сбора рынка: отправить изменения, появившиеся с прошлой отправки */
 async function notifyNews() {
   const d = readJson(path.join(DIR, 'public', 'data.json'), null), since = CFG.newsSentAt || 0;
@@ -2616,7 +2616,7 @@ async function sellerRound(opt = {}) {
       let r;
       try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) {
         round.note = String(e.message || e).slice(0, 120);
-        if (/429/.test(round.note)) { st.refused = Math.min(6, (st.refused || 0) + 1); const hrs = Math.min(12, 2 ** (st.refused - 1)); st.pauseUntil = Date.now() + hrs * 3600000; round.note += ` — Steam просит подождать, продавец на паузе на ${hrs} ч`; break; }      // отказ за отказом — ждём всё дольше: 1, 2, 4, 8, 12 часов      // дальше стучаться бессмысленно и вредно
+        if (/429/.test(round.note)) { const m = exitState.market || (exitState.market = { open: null, at: 0, since: 0, checks: 0 }); if (m.open !== false) { m.open = false; m.since = Date.now(); } m.at = Date.now(); st.refused = Math.min(6, (st.refused || 0) + 1); const hrs = Math.min(12, 2 ** (st.refused - 1)); st.pauseUntil = Date.now() + hrs * 3600000; round.note += ` — Steam просит подождать, продавец на паузе на ${hrs} ч`; break; }      // отказ за отказом — ждём всё дольше: 1, 2, 4, 8, 12 часов      // дальше стучаться бессмысленно и вредно
         continue;      // одно название не удалось — остальные продолжаем
       }
       st.refused = 0;
@@ -2649,6 +2649,34 @@ async function sellerRound(opt = {}) {
   }
   return round;
 }
+/**
+ * Дозор площадки: принимает ли Steam выставление лотов от программы. Запрос безвредный — с номером предмета, которого нет:
+ * открытая площадка отвечает «предмета нет в инвентаре», закрытая — отказом 429. Ничего не выставляется.
+ */
+async function marketProbe() {
+  const acc = accounts.find((a) => a.login === exitState.hub);
+  if (!acc) return { error: 'хаб не выбран' };
+  const m = exitState.market || (exitState.market = { open: null, at: 0, since: 0, checks: 0 });
+  let s = null, own = false;
+  try {
+    const w = farm.savedWeb(acc, 20);
+    if (w) s = { cookie: w.cookie, steamid: w.steamid }; else { if (sellerBusy) return { skipped: true }; s = await farm.login(acc, hubOpts()); own = true; }
+    const r = await farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy, timeout: 20000, tries: 1,
+      form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1] || '', appid: 753, contextid: 6, assetid: '1', amount: 1, price: 234 },
+      headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
+    const open = r.status === 200 && /success/.test(r.body || '') ? true : r.status === 429 ? false : null;      // null — ответ непонятный (сессия слетела, сеть), состояние не меняем
+    m.at = Date.now(); m.checks++; m.last = r.status;
+    if (open !== null && open !== m.open) {
+      m.open = open; m.since = Date.now(); saveExit();
+      log(`Площадка: выставление лотов от программы ${open ? 'снова принимается' : 'отклоняется'}`);
+      if (open) { const st = sellerCfg(); st.pauseUntil = 0; st.refused = 0; st.last = 0; }      // открылась — продавцу круг вне очереди
+    }
+    saveExit();
+    return { open: m.open, status: r.status };
+  } catch (e) { return { error: String(e.message || e).slice(0, 120) }; }
+  finally { if (own && s) farm.closeSession(s); }
+}
+setInterval(() => { const st = sellerCfg(), m = exitState.market || {}; if (st.on && exitState.hub && (m.open === false || Date.now() < (st.pauseUntil || 0)) && Date.now() - (m.at || 0) >= 30 * 60000) marketProbe().catch(() => {}); }, 60000);
 setInterval(() => { const st = sellerCfg(); if (st.on && exitState.hub && !sellerBusy && Date.now() >= (st.pauseUntil || 0) && Date.now() - (st.last || 0) >= st.everyMin * 60000) sellerRound().catch(() => {}); }, 60000);
 /** блок «умный продавец» для главной страницы */
 function sellerBlock() {
@@ -2657,6 +2685,7 @@ function sellerBlock() {
   const open = lots.filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0), 0), sold = lots.filter((l) => l.done).reduce((n, l) => n + (l.n || 0), 0);
   return `<h4 style="margin:16px 0 6px">Умный продавец ${st.on ? badge('включён', 'ok') : badge('выключен', 'warn')} ${sellerBusy ? badge('идёт круг', 'warn') : ''}</h4>
 <p class="mut" style="margin:0 0 8px">Держит лоты хаба первыми в очереди: раз в ${nf(st.everyMin)} мин проверяет цены и, если перебили, ставит заново на ${nf(st.undercutRub, 2)} ₽ дешевле, но не ниже ${nf(st.minRub, 2)} ₽. Лотов на площадке: ${nf(open)}, ушло: ${nf(sold)}.</p>
+${(() => { const m = exitState.market || {}; return m.at ? `<p style="margin:0 0 8px">${m.open === false ? badge('Steam отклоняет выставление от программы', 'bad') : m.open ? badge('Steam принимает выставление', 'ok') : badge('состояние площадки неизвестно', 'warn')} <span class="mut">${m.since ? 'с ' + when(m.since) + ' · ' : ''}проверено ${when(m.at)}, проверка каждые полчаса безвредным запросом${st.pauseUntil > Date.now() ? ' · продавец на паузе до ' + when(st.pauseUntil) : ''}</span></p>` : ''; })()}
 <form class="form" style="margin:0" onsubmit="post('/api/seller/set',{on:this.on.checked,everyMin:+this.e.value,minRub:+this.m.value,appids:this.a.value.split(/[ ,]+/).filter(Boolean).map(Number)});return false">
 ${field('Включён', `<input name="on" type="checkbox" ${st.on ? 'checked' : ''}>`)}${field('Круг, мин', `<input name="e" type="number" min="3" max="240" value="${st.everyMin}" style="width:70px">`)}${field('Пол цены, ₽', `<input name="m" type="number" step="0.01" min="0.1" value="${st.minRub}" style="width:80px">`)}${field('Игры (appid через запятую)', `<input name="a" value="${esc((st.appids || []).join(', '))}" style="width:220px">`)}<button>Сохранить</button></form>
 ${logs.length ? `<div class="wrap" style="margin-top:8px"><table><thead><tr><th>Круг</th><th class="num">Проверено</th><th class="num">Стоят первыми</th><th class="num">Перевыставлено</th><th class="num">Ушло</th><th class="num">На полу</th><th class="num">Лотов осталось</th><th class="num">Баланс хаба</th></tr></thead><tbody>
@@ -3570,6 +3599,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
       else if (u.pathname === '/api/hub/browser/open') { out = await hbOpen(); }
       else if (u.pathname === '/api/hub/browser/state') { out = await hbState(); if (out.isHub) { sellerCfg().pauseUntil = 0; saveExit(); } }
+      else if (u.pathname === '/api/market/probe') out = await marketProbe();
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
       else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2, { relist: !!body.relist, undercutRub: Number(body.undercutRub) || 0 });
       else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await farm.login(a0, hubOpts()); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { farm.closeSession(s0); } } }
