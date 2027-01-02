@@ -2706,6 +2706,32 @@ async function marketProbe() {
   } catch (e) { return { error: String(e.message || e).slice(0, 120) }; }
   finally { if (own && s) sessClose(s); }
 }
+/**
+ * Проверка догадки: Steam выдаёт посетителю свои служебные cookie (номер браузера, страна), а программа их не хранила и не возвращала.
+ * Здесь программа ведёт себя как обычный веб-клиент: открывает страницу, запоминает то, что Steam сам велел запомнить, и с этим делает
+ * ту же безвредную пробу выставления. Ничего не подделывается — возвращается только то, что выдал сам Steam.
+ */
+async function marketProbeJar(n = 3) {
+  const pool = accounts.filter((a) => a.login !== exitState.hub && a.status === 'ok' && farm.savedWeb(a, 20)).sort(() => Math.random() - 0.5).slice(0, n), out = { tests: [] };
+  for (const a of pool) {
+    const w = farm.savedWeb(a, 20), t = { got: [], plain: null, jar: null };
+    try {
+      const jar = new Map();
+      for (const kv of String(w.cookie).split(/;\s*/)) { const i = kv.indexOf('='); if (i > 0) jar.set(kv.slice(0, i), kv.slice(i + 1)); }
+      const take = (r) => { for (const c of r.setCookie || []) { const kv = c.split(';')[0], i = kv.indexOf('='); if (i > 0 && !jar.has(kv.slice(0, i))) { jar.set(kv.slice(0, i), kv.slice(i + 1)); t.got.push(kv.slice(0, i)); } } };
+      const str = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+      const post = (cookie) => farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie, proxy: a.proxy, timeout: 20000, tries: 1, noGuard: true,
+        form: { sessionid: jar.get('sessionid') || '', appid: 753, contextid: 6, assetid: '1', amount: 1, price: 234 },
+        headers: { Referer: `https://steamcommunity.com/profiles/${w.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
+      t.plain = (await post(w.cookie)).status; await farm.sleep(3000);
+      take(await farm.httpRequest(`https://steamcommunity.com/profiles/${w.steamid}/inventory/`, { cookie: str(), proxy: a.proxy, timeout: 30000, tries: 1, noGuard: true })); await farm.sleep(1500);
+      take(await farm.httpRequest('https://steamcommunity.com/market/', { cookie: str(), proxy: a.proxy, timeout: 40000, tries: 1, noGuard: true })); await farm.sleep(2000);
+      const r = await post(str()); t.jar = r.status; t.body = String(r.body || '').slice(0, 60);
+    } catch (e) { t.error = String(e.message || e).slice(0, 80); }
+    out.tests.push(t); await farm.sleep(3000);
+  }
+  return out;
+}
 /** та же безвредная проверка на нескольких других аккаунтах: видно, закрыто ли выставление для всех или только для хаба */
 async function marketProbeMany(n = 5) {
   const pool = accounts.filter((a) => a.login !== exitState.hub && a.status === 'ok' && farm.savedWeb(a, 20)).sort(() => Math.random() - 0.5).slice(0, n), out = { asked: 0, open: 0, closed: 0, other: 0, statuses: [] };
@@ -3644,6 +3670,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/conv/set') { const cv = convCfg(); cv.on = !!body.on; if (cv.on) { sellerCfg().on = true; cv.lastResume = 0; } saveExit(); log(`Конвейер ${cv.on ? 'включён' : 'выключен'}`); out = { ...cv, hub: !!exitState.hub }; }
       else if (u.pathname === '/api/conv/accept') out = await hubAccept();
       else if (u.pathname === '/api/seller/run') { if (body.dry) out = await sellerRound({ dry: true }); else { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; } }
+      else if (u.pathname === '/api/sellwatch/jar') out = await marketProbeJar(Math.min(5, Number(body.n) || 3));
       else if (u.pathname === '/api/sellwatch/many') out = await marketProbeMany(Math.min(10, Number(body.n) || 5));
       else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
       else if (u.pathname === '/api/hub/browser/open') { out = await hbOpen(); }
