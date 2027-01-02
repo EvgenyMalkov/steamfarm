@@ -127,8 +127,13 @@ const confQuery = (s, acc, tag) => {
   return new URLSearchParams({ p: SteamTotp.getDeviceID(s.steamid), a: s.steamid, k: SteamTotp.getConfirmationKey(acc.identity_secret, time, tag), t: String(time), m: 'react', tag }).toString();
 };
 /** список ожидающих мобильных подтверждений: [{id, nonce, type, creator_id, ...}]; type 3 — лот площадки, creator_id — номер лота */
+const confLast = new Map();      // когда у аккаунта последний раз спрашивали список подтверждений
 async function confList(s, acc) {
   if (!acc.identity_secret) throw new Error('нет identity_secret в maFile — подтвердить нечем');
+  // Как в ASF (ConfirmationsLimiterDelay): между двумя запросами списка подтверждений одного аккаунта — не меньше 10 секунд, иначе Steam перестаёт его отдавать.
+  const gap = 10000 - (Date.now() - (confLast.get(s.steamid) || 0));
+  if (gap > 0) await sleep(gap);
+  confLast.set(s.steamid, Date.now());
   const r = await httpRequest('https://steamcommunity.com/mobileconf/getlist?' + confQuery(s, acc, 'list'), { cookie: s.cookie, proxy: acc.proxy });
   const j = tryJson(r.body);
   if (!j || !j.success) throw new Error('подтверждения: список не получен' + (j && j.message ? ' — ' + j.message : ''));

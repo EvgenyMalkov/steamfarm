@@ -2450,7 +2450,7 @@ function convResume() {
   const t0 = subs[0], logins = [...new Set(subs.flatMap((t) => t.logins || []))].filter((l) => { const a = accounts.find((x) => x.login === l); return a && a.status === 'ok' && !(a.dropsLeft === 0 && a.dropsAt && Date.now() - a.dropsAt < 10 * 86400000); });
   if (!logins.length) return { skipped: 'всё выбито' };
   const item = { kind: 'sub', subid: t0.subid, name: t0.name, price: t0.price, cur: t0.cur || 'RUB', appids: [...new Set(subs.flatMap((t) => t.appids || []))], packAppids: t0.packAppids || null, more: t0.more || null, sell: 'keep', rev: 0, profit: 0 };
-  const r = startTest(item, 0, logins, t0.fast || []);
+  const r = startTest(item, 0, logins, []);      // «быстрый» режим (несколько игр сразу) не используем: по данным ASF карточки при этом почти не падают
   if (!r.error) log(`Конвейер: фарм продолжен на ${logins.length} аккаунтах`);
   return r.error ? r : { ok: true, accounts: logins.length };
 }
