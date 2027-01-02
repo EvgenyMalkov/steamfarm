@@ -111,9 +111,11 @@ async function measure(s, acc, appids, { currencyId } = {}) {
 // ---------- продажа ----------
 /** Выставить предмет: receive — сколько получит продавец (минимальные единицы валюты кошелька) */
 async function sellItem(s, acc, assetid, receive) {
-  const r = await httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy,
-    form: { sessionid: cookieVal(s.cookie, 'sessionid'), appid: 753, contextid: 6, assetid, amount: 1, price: receive },
-    headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
+  // s.viaBrowser — выставление идёт из настоящего браузера, где в этот аккаунт вошёл сам владелец: программе Steam выставление отклоняет
+  const form = { sessionid: cookieVal(s.cookie, 'sessionid'), appid: 753, contextid: 6, assetid, amount: 1, price: receive };
+  const r = s.viaBrowser ? await s.viaBrowser('https://steamcommunity.com/market/sellitem/', form)
+    : await httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy, form,
+      headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
   const j = tryJson(r.body);
   if (!j) { dump('sellitem', `HTTP ${r.status}\n${r.body}`); throw new Error('продажа: HTTP ' + r.status); }
   if (!j.success) throw new Error('продажа: ' + (j.message || JSON.stringify(j).slice(0, 120)));

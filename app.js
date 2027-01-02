@@ -2391,6 +2391,7 @@ ${convBlock()}
 ${rows.length ? `<h4 style="margin:16px 0 6px">Что купить на один билет${ticket ? ` (даёт около ${nf(ticket / 1.15, 0)} ₽ на кошелёк)` : ''}</h4><div class="wrap"><table><thead><tr><th>Набор</th><th class="num">Цена</th><th class="num">Игр</th><th class="num">Наборов с аккаунта</th><th class="num">Ботам, настоящими</th><th class="num">Уже есть на аккаунтах</th></tr></thead><tbody>
 ${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a></td><td class="num">${nf(p.rub)} ₽</td><td class="num">${p.games.length}</td><td class="num">${nf(p.sets, 2)}</td><td class="num">${p.out != null ? nf(p.out, 1) + ' ₽' : '—'}</td><td class="num">${nf(p.have)}</td></tr>`).join('')}</tbody></table></div>
 <p class="mut" style="margin:6px 0 0">Число наборов — оценка: с игры падает половина набора. Аккаунтам, где игры уже есть, набор карточек не даст.</p>` : ''}
+${hbBlock()}
 ${sellerBlock()}
 ${surveyBlock()}
 ${sales.length ? `<h4 style="margin:16px 0 6px">Продажи ботам</h4><div class="wrap"><table><thead><tr><th>Когда</th><th>Бот</th><th class="num">Наборов</th><th class="num">Ключей</th><th class="num">Самоцветов</th><th>Итог</th></tr></thead><tbody>
@@ -2467,6 +2468,71 @@ function convBlock() {
   return `<div class="form" style="margin-top:12px;align-items:center"><form style="margin:0" onsubmit="post('/api/conv/set',{on:${cv.on ? 'false' : 'true'}});return false"><button class="${cv.on ? '' : 'pri'}" ${exitState.hub ? '' : 'disabled'}>${cv.on ? 'Выключить конвейер' : 'Включить конвейер'}</button></form>
 <span>${cv.on ? badge('конвейер включён', 'ok') : badge('конвейер выключен', 'warn')} фарм → хаб → площадка, без покупок · сейчас фармят ${nf(farming)} акк. · хаб принял ${nf(cv.accepted || 0)} обменов, ${nf(cv.cards || 0)} карточек${cv.pending ? ' · ждут приёма новые обмены' : ''}</span></div>`;
 }
+// ---------- браузер хаба ----------
+// Выставление лотов Steam принимает из браузера и отклоняет от программы. Поэтому для одного аккаунта — хаба — программа
+// открывает обычный Chrome с отдельным профилем; владелец один раз входит в нём в хаб сам, и лоты выставляются со страницы Steam
+// в этом окне. Никакой подмены: это настоящий браузер с настоящим входом. Пароль и код программа в него не вводит.
+const HB = { port: 9377, proc: null, ws: null, seq: 0, wait: new Map(), state: { open: false, steamid: '', at: 0, note: '' } };
+function chromePath() {
+  const env = process.env, c = [CFG.chromePath, path.join(env.PROGRAMFILES || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'), path.join(env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'), path.join(env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'), '/usr/bin/google-chrome', '/usr/bin/chromium'];
+  return c.find((x) => x && fs.existsSync(x)) || '';
+}
+async function hbTargets() { const r = await fetch(`http://127.0.0.1:${HB.port}/json`, { signal: AbortSignal.timeout(4000) }); return r.json(); }
+async function hbOpen() {
+  try { await hbTargets(); return { ok: true, note: 'браузер хаба уже открыт' }; } catch { /* не запущен — запускаем */ }
+  const exe = chromePath();
+  if (!exe) return { error: 'Chrome не найден — укажи путь в farm.config.json, поле chromePath' };
+  const dir = path.join(DATA, 'chrome-hub');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* */ }
+  HB.proc = require('child_process').spawn(exe, [`--remote-debugging-port=${HB.port}`, '--remote-debugging-address=127.0.0.1', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check', ...(process.env.FARM_CHROME_FLAGS ? process.env.FARM_CHROME_FLAGS.split(' ') : []), 'https://steamcommunity.com/login/home/?goto=market%2F'], { detached: true, stdio: 'ignore' });
+  HB.proc.unref();
+  for (let i = 0; i < 20; i++) { await farm.sleep(700); try { await hbTargets(); log('Браузер хаба открыт'); return { ok: true }; } catch { /* ещё стартует */ } }
+  return { error: 'Chrome запущен, но не отвечает' };
+}
+async function hbSocket() {
+  if (HB.ws && HB.ws.readyState === 1) return HB.ws;
+  const list = await hbTargets();
+  let t = list.find((x) => x.type === 'page' && /^https:\/\/steamcommunity\.com\//.test(x.url) && !/\/login/.test(x.url));
+  if (!t) { const r = await fetch(`http://127.0.0.1:${HB.port}/json/new?${encodeURIComponent('https://steamcommunity.com/market/')}`, { method: 'PUT', signal: AbortSignal.timeout(6000) }); t = await r.json(); await farm.sleep(5000); }
+  const ws = new WebSocket(t.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('нет связи с браузером хаба')); setTimeout(() => rej(new Error('браузер хаба не отвечает')), 6000); });
+  ws.onmessage = (ev) => { try { const m = JSON.parse(ev.data); const w = HB.wait.get(m.id); if (w) { HB.wait.delete(m.id); w(m); } } catch { /* */ } };
+  ws.onclose = () => { if (HB.ws === ws) HB.ws = null; };
+  HB.ws = ws;
+  return ws;
+}
+/** выполнить выражение на странице Steam в браузере хаба и вернуть его значение */
+async function hbEval(expression, timeout = 30000) {
+  const ws = await hbSocket(), id = ++HB.seq;
+  const m = await new Promise((res, rej) => { HB.wait.set(id, res); ws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })); setTimeout(() => { HB.wait.delete(id); rej(new Error('страница в браузере хаба не ответила')); }, timeout); });
+  if (m.error || (m.result && m.result.exceptionDetails)) throw new Error('браузер хаба: ' + JSON.stringify(m.error || m.result.exceptionDetails.text || m.result.exceptionDetails).slice(0, 140));
+  return m.result.result.value;
+}
+/** кто вошёл в браузере хаба: {open, steamid} — сверяем с хабом перед каждым использованием */
+async function hbState() {
+  const st = HB.state; st.at = Date.now(); st.note = '';
+  try {
+    await hbTargets(); st.open = true;
+    const v = await hbEval("fetch('https://steamcommunity.com/chat/clientjstoken',{credentials:'include'}).then(r=>r.json()).then(j=>({in:!!j.logged_in,id:String(j.steamid||'')})).catch(e=>({in:false,id:'',e:String(e)}))", 15000);
+    st.steamid = v && v.in ? v.id : '';
+  } catch (e) { st.open = /ECONNREFUSED|fetch failed|timeout|aborted/i.test(String(e.message || e)) ? false : st.open; st.steamid = ''; st.note = String(e.message || e).slice(0, 100); }
+  const hubAcc = accounts.find((a) => a.login === exitState.hub);
+  st.ready = !!(st.steamid && hubAcc && String(hubAcc.steamid) === st.steamid);
+  return { open: st.open, loggedIn: !!st.steamid, isHub: st.ready, note: st.note };
+}
+/** запрос формы со страницы Steam в браузере хаба; sessionid подставляется браузерный. Возвращает {status, body} как httpRequest */
+async function hbPost(url, form) {
+  if (!/^https:\/\/steamcommunity\.com\//.test(url)) throw new Error('браузер хаба ходит только на steamcommunity.com');
+  const expr = `(async()=>{const f=${JSON.stringify(form)};f.sessionid=(document.cookie.match(/sessionid=([^;]+)/)||[])[1]||'';const r=await fetch(${JSON.stringify(url)},{method:'POST',credentials:'include',headers:{'Content-Type':'application/x-www-form-urlencoded; charset=UTF-8','X-Requested-With':'XMLHttpRequest'},body:new URLSearchParams(f)});return {status:r.status,body:await r.text()}})()`;
+  return hbEval(expr, 30000);
+}
+function hbBlock() {
+  const st = HB.state;
+  return `<h4 style="margin:16px 0 6px">Браузер хаба ${st.ready ? badge('вошёл хаб — лоты выставляются через него', 'ok') : st.open ? badge(st.steamid ? 'вошёл другой аккаунт' : 'открыт, вход не выполнен', 'warn') : badge('закрыт', 'warn')}</h4>
+<p class="mut" style="margin:0 0 8px">Steam принимает выставление лотов из браузера и отклоняет от программы. Открой окно, войди в нём в аккаунт хаба сам (логин, пароль, код) — один раз; дальше продавец выставляет лоты через это окно. Окно можно свернуть, закрывать нельзя.</p>
+<div class="form"><form style="margin:0" onsubmit="post('/api/hub/browser/open');return false"><button>Открыть браузер хаба</button></form><form style="margin:0" onsubmit="post('/api/hub/browser/state');return false"><button>Проверить вход</button></form></div>`;
+}
 // ---------- умный продавец: держит лоты хаба первыми в очереди ----------
 // Раз в everyMin минут смотрит цену каждой выставленной карточки. Перебили — снимает лоты этого названия и ставит заново
 // на undercutRub дешевле самого дешёвого чужого, но не ниже minRub и не чаще maxTries раз. Номера лотов ведёт сам (exit.json).
@@ -2483,6 +2549,8 @@ async function sellerRound(opt = {}) {
   try {
     s = await farm.login(acc, hubOpts());
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    const hb = await hbState().catch(() => ({ isHub: false }));
+    if (hb.isHub) { s.viaBrowser = hbPost; round.via = 'браузер'; }      // выставляем из настоящего браузера, если владелец вошёл в нём в хаб
     const lots = exitState.lots || (exitState.lots = {}), want = new Set((st.appids || []).map(Number));
     const rule = { undercut: Math.max(0, Math.round(st.undercutRub * 100)), floor: Math.round(st.minRub * 100), maxTries: st.maxTries };
     if (opt.reset) {      // начать с чистого листа: снять все лоты хаба (кругами — страница отдаёт их порциями) и забыть записи
@@ -3500,6 +3568,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/conv/accept') out = await hubAccept();
       else if (u.pathname === '/api/seller/run') { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; }
       else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
+      else if (u.pathname === '/api/hub/browser/open') { out = await hbOpen(); }
+      else if (u.pathname === '/api/hub/browser/state') { out = await hbState(); if (out.isHub) { sellerCfg().pauseUntil = 0; saveExit(); } }
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
       else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2, { relist: !!body.relist, undercutRub: Number(body.undercutRub) || 0 });
       else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await farm.login(a0, hubOpts()); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { farm.closeSession(s0); } } }
