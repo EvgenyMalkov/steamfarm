@@ -2391,7 +2391,6 @@ ${convBlock()}
 ${rows.length ? `<h4 style="margin:16px 0 6px">Что купить на один билет${ticket ? ` (даёт около ${nf(ticket / 1.15, 0)} ₽ на кошелёк)` : ''}</h4><div class="wrap"><table><thead><tr><th>Набор</th><th class="num">Цена</th><th class="num">Игр</th><th class="num">Наборов с аккаунта</th><th class="num">Ботам, настоящими</th><th class="num">Уже есть на аккаунтах</th></tr></thead><tbody>
 ${rows.map((p) => `<tr><td><a href="/deal?k=${encodeURIComponent('sub:' + p.id)}">${esc(p.name || 'набор ' + p.id)}</a></td><td class="num">${nf(p.rub)} ₽</td><td class="num">${p.games.length}</td><td class="num">${nf(p.sets, 2)}</td><td class="num">${p.out != null ? nf(p.out, 1) + ' ₽' : '—'}</td><td class="num">${nf(p.have)}</td></tr>`).join('')}</tbody></table></div>
 <p class="mut" style="margin:6px 0 0">Число наборов — оценка: с игры падает половина набора. Аккаунтам, где игры уже есть, набор карточек не даст.</p>` : ''}
-${hbBlock()}
 ${sellerBlock()}
 ${surveyBlock()}
 ${sales.length ? `<h4 style="margin:16px 0 6px">Продажи ботам</h4><div class="wrap"><table><thead><tr><th>Когда</th><th>Бот</th><th class="num">Наборов</th><th class="num">Ключей</th><th class="num">Самоцветов</th><th>Итог</th></tr></thead><tbody>
@@ -2550,8 +2549,6 @@ async function sellerRound(opt = {}) {
   try {
     s = await farm.login(acc, hubOpts());
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
-    const hb = await hbState().catch(() => ({ isHub: false }));
-    if (hb.isHub) { s.viaBrowser = hbPost; round.via = 'браузер'; }      // выставляем из настоящего браузера, если владелец вошёл в нём в хаб
     const lots = exitState.lots || (exitState.lots = {}), want = new Set((st.appids || []).map(Number));
     const rule = { undercut: Math.max(0, Math.round(st.undercutRub * 100)), floor: Math.round(st.minRub * 100), maxTries: st.maxTries };
     if (opt.reset) {      // начать с чистого листа: снять все лоты хаба (кругами — страница отдаёт их порциями) и забыть записи
@@ -2602,6 +2599,7 @@ async function sellerRound(opt = {}) {
       }
       else if (d.act === 'hold') { if (L && L.ids && L.ids.length && !L.done) { round.held += L.ids.length; L.gone = 0; } }
       else if (d.act === 'floor') { round.floor += L.ids.length; L.floor = true; }
+      else if (d.act === 'relist' && L.at && Date.now() - L.at < 60 * 60000) { round.held += L.ids.length; }      // одно название перевыставляем не чаще раза в час: частые снятия и выставления Steam и закрыл
       else if (d.act === 'relist') {
         for (const id of L.ids) { if (await ops.removeListing(s, acc, id).catch(() => false)) round.removed++; await farm.sleep(500); }
         L.ids = []; L.tries = (L.tries || 0) + 1; pulled = true; todo.set(h, d.price);
@@ -2618,9 +2616,10 @@ async function sellerRound(opt = {}) {
       let r;
       try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) {
         round.note = String(e.message || e).slice(0, 120);
-        if (/429/.test(round.note)) { st.pauseUntil = Date.now() + 60 * 60000; round.note += ' — Steam просит подождать, продавец на паузе на час'; break; }      // дальше стучаться бессмысленно и вредно
+        if (/429/.test(round.note)) { st.refused = Math.min(6, (st.refused || 0) + 1); const hrs = Math.min(12, 2 ** (st.refused - 1)); st.pauseUntil = Date.now() + hrs * 3600000; round.note += ` — Steam просит подождать, продавец на паузе на ${hrs} ч`; break; }      // отказ за отказом — ждём всё дольше: 1, 2, 4, 8, 12 часов      // дальше стучаться бессмысленно и вредно
         continue;      // одно название не удалось — остальные продолжаем
       }
+      st.refused = 0;
       if (r.confirmed < r.listed) { round.unconfirmed = (round.unconfirmed || 0) + (r.listed - r.confirmed); round.note = `не подтверждено лотов: ${round.unconfirmed} — снимутся и встанут заново в следующем круге`; }
       const L = lots[h] || (lots[h] = { tries: 0 }), was = L.ids && !L.done ? L.ids : [];
       // Точную цену покупателя Steam считает сам; сверяемся со стаканом сразу после выставления, иначе следующая проверка примет округление за «ушло».
