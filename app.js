@@ -2301,6 +2301,33 @@ function packsPlan() {
       games, cards: games.reduce((n, g) => n + g.drops, 0), sets: r2(games.reduce((n, g) => n + g.drops / g.size, 0)), market: r2(priced.reduce((n, g) => n + g.drops * g.price / 1.15, 0)), unpriced: games.length - priced.length };
   }) };
 }
+// ---------- общий вход для хаба и разведчиков ----------
+// Раньше каждая операция с хабом входила в аккаунт заново — десятки входов в час, а две операции сразу выбивали друг друга.
+// Теперь вход один: операции встают в очередь и пользуются одной сессией; через три минуты простоя она закрывается.
+const SESS = new Map();
+async function sessOpen(acc) {
+  let e = SESS.get(acc.login);
+  if (!e) { e = { s: null, at: 0, lock: Promise.resolve(), idle: null }; SESS.set(acc.login, e); }
+  let release; const prev = e.lock; e.lock = new Promise((r) => { release = r; });
+  await prev;
+  clearTimeout(e.idle);
+  try {
+    if (!(e.s && e.s.user && e.s.user.steamID && Date.now() - e.at < 15 * 60000)) {
+      if (e.s) { try { farm.closeSession(e.s); } catch { /* */ } e.s = null; }
+      e.s = await farm.login(acc, { dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.loginTimeoutSec }); e.at = Date.now();
+    }
+  } catch (err) { e.s = null; release(); throw err; }
+  try { e.s.user.chat.removeAllListeners('friendMessage'); } catch { /* */ }
+  e.s._release = release; e.s._login = acc.login;
+  return e.s;
+}
+function sessClose(s) {
+  if (!s) return;
+  if (!s._login) { farm.closeSession(s); return; }
+  const e = SESS.get(s._login), rel = s._release; s._release = null;
+  if (e) e.idle = setTimeout(() => { if (e.s === s && !s._release) { try { farm.closeSession(s); } catch { /* */ } e.s = null; } }, 3 * 60000);
+  if (rel) rel();
+}
 // ---------- хабы и продажа наборов ботам ----------
 // Хаб — свой аккаунт, на который обменами сводятся карточки с фермы. На хабе они складываются в полные наборы,
 // наборы сдаются ботам уровней за ключи TF2 (или самоцветы), остаток продаётся на площадке с одного кошелька.
@@ -2325,7 +2352,7 @@ function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
   (async () => {
     let s = null;
     try {
-      s = await farm.login(acc, hubOpts());
+      s = await sessOpen(acc);
       if (s.refreshToken) acc.refreshToken = s.refreshToken;
       const u = s.user, inbox = new Map();
       u.chat.on('friendMessage', (m) => { try { const id = String(m.steamid_friend); if (!inbox.has(id)) inbox.set(id, []); inbox.get(id).push(String(m.message_no_bbcode || m.message || '').replace(/\s+/g, ' ').slice(0, 400)); } catch { /* */ } });
@@ -2353,7 +2380,7 @@ function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
         await farm.sleep(2500);
       }
     } catch (e) { survey.note = String(e.message || e).slice(0, 160); }
-    finally { if (s) farm.closeSession(s); survey.running = false; survey.at = Date.now(); log(`Опрос ботов: спрошено ${fresh.length}, готовы взять ${fresh.filter((r) => r.keys > 0 || (r.reply.length && !r.no)).length}`); }
+    finally { if (s) sessClose(s); survey.running = false; survey.at = Date.now(); log(`Опрос ботов: спрошено ${fresh.length}, готовы взять ${fresh.filter((r) => r.keys > 0 || (r.reply.length && !r.no)).length}`); }
   })();
   return { ok: true, bots: list.length };
 }
@@ -2402,7 +2429,7 @@ const hubOpts = () => ({ dataDir: path.join(DATA, 'steam'), timeoutSec: CFG.logi
 async function hubInfo(login, opts = {}) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   try {
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     acc.steamid = s.steamid;
@@ -2412,7 +2439,7 @@ async function hubInfo(login, opts = {}) {
     const out = { login, privacy: pv, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
     if (acc.tradeUrl) { exitState.hub = login; exitState.info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover }; saveExit(); }
     return out;
-  } finally { farm.closeSession(s); }
+  } finally { sessClose(s); }
 }
 // ---------- конвейер: фарм → хаб → площадка, без покупок ----------
 // Включён — программа сама: после запуска (и после обновления) продолжает фарм купленных наборов; дофармивший аккаунт
@@ -2428,7 +2455,7 @@ async function hubAccept() {
   const out = { offers: 0, cards: 0, foreign: 0 };
   let s = null;
   try {
-    s = await farm.login(acc, hubOpts());
+    s = await sessOpen(acc);
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     const own = new Set(accounts.map((a) => String(a.steamid || '')).filter(Boolean));
     for (const o of await ops.incomingOffers(s, acc)) {
@@ -2437,7 +2464,7 @@ async function hubAccept() {
       await farm.sleep(800);
     }
   } catch (e) { out.note = String(e.message || e).slice(0, 120); }
-  finally { if (s) farm.closeSession(s); sellerBusy = false; cv.lastAccept = Date.now(); if (!out.note) cv.pending = 0; cv.accepted += out.offers; cv.cards += out.cards; saveExit(); }
+  finally { if (s) sessClose(s); sellerBusy = false; cv.lastAccept = Date.now(); if (!out.note) cv.pending = 0; cv.accepted += out.offers; cv.cards += out.cards; saveExit(); }
   if (out.offers) { log(`Хаб ${acc.login}: принято обменов ${out.offers}, карточек ${out.cards}`); sellerCfg().last = 0; }      // новые карточки — продавцу круг вне очереди
   else if (out.note) notify(`⚠️ Хаб не принял обмены: ${out.note}`);
   return out;
@@ -2547,11 +2574,11 @@ async function sellerRound(opt = {}) {
   const round = { at: Date.now(), checked: 0, held: 0, relisted: 0, listed: 0, sold: 0, floor: 0, removed: 0, balance: null, note: '' };
   let s = null;
   try {
-    s = await farm.login(acc, hubOpts());
+    s = await sessOpen(acc);
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     const lots = exitState.lots || (exitState.lots = {}), want = new Set((st.appids || []).map(Number));
     const rule = { undercut: Math.max(0, Math.round(st.undercutRub * 100)), floor: Math.round(st.minRub * 100), maxTries: st.maxTries };
-    if (opt.reset) {      // начать с чистого листа: снять все лоты хаба (кругами — страница отдаёт их порциями) и забыть записи
+    if (opt.reset && !opt.dry) {      // начать с чистого листа: снять все лоты хаба (кругами — страница отдаёт их порциями) и забыть записи
       const seen = new Set();
       for (let i = 0; i < 12; i++) {
         const mine = (await ops.myListings(s, acc)).filter((l) => !seen.has(l.id));
@@ -2600,6 +2627,7 @@ async function sellerRound(opt = {}) {
       else if (d.act === 'hold') { if (L && L.ids && L.ids.length && !L.done) { round.held += L.ids.length; L.gone = 0; } }
       else if (d.act === 'floor') { round.floor += L.ids.length; L.floor = true; }
       else if (d.act === 'relist' && L.at && Date.now() - L.at < 60 * 60000) { round.held += L.ids.length; }      // одно название перевыставляем не чаще раза в час: частые снятия и выставления Steam и закрыл
+      else if (d.act === 'relist' && opt.dry) { round.wouldRelist = (round.wouldRelist || 0) + L.ids.length; }
       else if (d.act === 'relist') {
         for (const id of L.ids) { if (await ops.removeListing(s, acc, id).catch(() => false)) round.removed++; await farm.sleep(500); }
         L.ids = []; L.tries = (L.tries || 0) + 1; pulled = true; todo.set(h, d.price);
@@ -2611,6 +2639,7 @@ async function sellerRound(opt = {}) {
     for (const [h, price] of todo) {
       const cards = inv[h] || [];
       if (!cards.length) continue;
+      if (opt.dry) { round.wouldList = (round.wouldList || 0) + cards.length; round.wouldRub = r2((round.wouldRub || 0) + cards.length * ops.sellerGets(price) / 100); continue; }      // пробный круг: считаем, но ничего не выставляем
       const receive = ops.sellerGets(price);
       if (receive < 1) continue;
       let r;
@@ -2635,7 +2664,7 @@ async function sellerRound(opt = {}) {
     if (round.balance != null && acc.wallet) acc.wallet.balance = round.balance;
   } catch (e) { round.note = String(e.message || e).slice(0, 160); }
   finally {
-    if (s) farm.closeSession(s);
+    if (s) sessClose(s);
     sellerBusy = false; st.last = Date.now();
     const lots = exitState.lots || {};
     round.open = Object.values(lots).filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0), 0);
@@ -2661,7 +2690,7 @@ async function marketProbe() {
   let s = null, own = false;
   try {
     const w = farm.savedWeb(acc, 20);
-    if (w) s = { cookie: w.cookie, steamid: w.steamid }; else { if (sellerBusy) return { skipped: true }; s = await farm.login(acc, hubOpts()); own = true; }
+    if (w) s = { cookie: w.cookie, steamid: w.steamid }; else { if (sellerBusy) return { skipped: true }; s = await sessOpen(acc); own = true; }
     const r = await farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: s.cookie, proxy: acc.proxy, timeout: 20000, tries: 1, probe: true,
       form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1] || '', appid: 753, contextid: 6, assetid: '1', amount: 1, price: 234 },
       headers: { Referer: `https://steamcommunity.com/profiles/${s.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
@@ -2675,7 +2704,24 @@ async function marketProbe() {
     saveExit();
     return { open: m.open, status: r.status };
   } catch (e) { return { error: String(e.message || e).slice(0, 120) }; }
-  finally { if (own && s) farm.closeSession(s); }
+  finally { if (own && s) sessClose(s); }
+}
+/** та же безвредная проверка на нескольких других аккаунтах: видно, закрыто ли выставление для всех или только для хаба */
+async function marketProbeMany(n = 5) {
+  const pool = accounts.filter((a) => a.login !== exitState.hub && a.status === 'ok' && farm.savedWeb(a, 20)).sort(() => Math.random() - 0.5).slice(0, n), out = { asked: 0, open: 0, closed: 0, other: 0, statuses: [] };
+  for (const a of pool) {
+    const w = farm.savedWeb(a, 20);
+    try {
+      const r = await farm.httpRequest('https://steamcommunity.com/market/sellitem/', { cookie: w.cookie, proxy: a.proxy, timeout: 20000, tries: 1, noGuard: true,
+        form: { sessionid: (/sessionid=([^;]+)/.exec(w.cookie) || [])[1] || '', appid: 753, contextid: 6, assetid: '1', amount: 1, price: 234 },
+        headers: { Referer: `https://steamcommunity.com/profiles/${w.steamid}/inventory`, Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' } });
+      out.asked++; out.statuses.push(r.status);
+      if (r.status === 200 && /success/.test(r.body || '')) out.open++; else if (r.status === 429) out.closed++; else out.other++;
+    } catch (e) { out.other++; out.statuses.push(String(e.message || e).slice(0, 30)); }
+    await farm.sleep(4000);
+  }
+  log(`Площадка: проверка на ${out.asked} других аккаунтах — принимает ${out.open}, отклоняет ${out.closed}, непонятно ${out.other}`);
+  return out;
 }
 setInterval(() => { const st = sellerCfg(), m = exitState.market || {}; if (st.on && exitState.hub && (m.open === false || Date.now() < (st.pauseUntil || 0)) && Date.now() - (m.at || 0) >= 30 * 60000) marketProbe().catch(() => {}); }, 60000);
 setInterval(() => { const st = sellerCfg(); if (st.on && exitState.hub && !sellerBusy && Date.now() >= (st.pauseUntil || 0) && Date.now() - (st.last || 0) >= st.everyMin * 60000) sellerRound().catch(() => {}); }, 60000);
@@ -2698,7 +2744,7 @@ async function hubProbe(login, url, find = [], opt = {}) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
   if (!/^https:\/\/(steamcommunity\.com|store\.steampowered\.com|api\.steampowered\.com)\//.test(url)) return { error: 'только адреса Steam' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   try {
     const via = opt.direct ? '' : opt.proxyOf ? (accounts.find((a) => a.login === opt.proxyOf) || acc).proxy : acc.proxy;      // direct — с домашнего адреса, без прокси      // проба тем же аккаунтом, но через адрес другого своего аккаунта: так видно, режет Steam аккаунт или адрес
     const r = await farm.httpRequest(url, { cookie: s.cookie, proxy: via, timeout: 30000, tries: 1, headers: opt.headers || {}, ...(opt.form ? { form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1], ...opt.form } } : {}) });
@@ -2710,13 +2756,13 @@ async function hubProbe(login, url, find = [], opt = {}) {
     }
     if (opt.head) out.head = body.slice(0, opt.head);
     return out;
-  } finally { farm.closeSession(s); }
+  } finally { sessClose(s); }
 }
 /** продать карточки хаба на площадке по цене самого дешёвого лота (не ниже minRub); appids пуст — все карточки. keepSets — не трогать столько полных наборов NukGames */
 async function hubSell(login, appids = [], minRub = 2, opt = {}) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   try {
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     let removed = 0, had = 0;
@@ -2738,19 +2784,19 @@ async function hubSell(login, appids = [], minRub = 2, opt = {}) {
     exitState.sale = { at: Date.now(), ...out }; saveExit();
     log(`Хаб ${login}: выставлено карточек ${out.listed} на ${out.expected} ₽, пропущено ${out.skipped}`);
     return out;
-  } finally { farm.closeSession(s); }
+  } finally { sessClose(s); }
 }
 /** состояние хаба на площадке: баланс кошелька и сколько лотов ещё висит */
 async function hubMarket(login) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   try {
     await farm.sleep(2500);      // кошелёк приходит вскоре после входа
     const w = s.user.wallet || {}, lots = await ops.activeListingsCount(s, acc);
     if (w.balance != null && acc.wallet) acc.wallet.balance = w.balance;
     return { balance: w.balance, lots, sale: exitState.sale || null };
-  } finally { farm.closeSession(s); }
+  } finally { sessClose(s); }
 }
 /** купить на кошелёк хаба товар площадки (мешок самоцветов, ключ TF2) не дороже maxRub за штуку, qty штук подряд */
 async function hubBuy(login, appid, hash, maxRub, qty = 1) {
@@ -2758,7 +2804,7 @@ async function hubBuy(login, appid, hash, maxRub, qty = 1) {
   if (!acc) return { error: 'нет такого аккаунта' };
   if (!(maxRub > 0) || !(qty >= 1 && qty <= 10)) return { error: 'нужны maxRub и qty от 1 до 10' };
   if (Number(appid) !== 753) return { error: 'пока покупаются только предметы Steam (753): мешок самоцветов' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   const out = { bought: 0, notes: [] };
   try {
     for (let i = 0; i < qty; i++) {
@@ -2769,7 +2815,7 @@ async function hubBuy(login, appid, hash, maxRub, qty = 1) {
     log(`Хаб ${login}: куплено «${hash}» ${out.bought} из ${qty}, не дороже ${maxRub} ₽`);
     return out;
   } catch (e) { out.error = String(e.message || e).slice(0, 200); return out; }
-  finally { farm.closeSession(s); }
+  finally { sessClose(s); }
 }
 /** собрать карточки игр appids с аккаунтов logins (или со всех) на хаб */
 async function hubCollect(login, appids, logins, limit, subs = []) {
@@ -2792,7 +2838,7 @@ async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys
   if (sell && !((keys > 0 && maxSetsPerKey > 0) || gemsPerSet > 0 || (minGems > 0 && maxCards > 0))) return { error: 'для продажи нужны keys и maxSetsPerKey, либо gemsPerSet, либо minGems и maxCards' };
   if (job && !job.finishedAt && job.active.has(hub)) return { error: 'хаб сейчас занят заданием' };
   const rec = { at: Date.now(), hub, bot: String(bot), kind: sell ? 'sell' : 'check', keys: 0, sets: 0, cards: 0, offer: '', chat: [], error: '' };
-  const s = await farm.login(acc, hubOpts());
+  const s = await sessOpen(acc);
   try {
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     const u = s.user, onMsg = (m) => { try { if (String(m.steamid_friend) === String(bot) && rec.chat.length < 40) rec.chat.push('бот: ' + String(m.message_no_bbcode || m.message || '').slice(0, 500)); } catch { /* */ } };
@@ -2825,7 +2871,7 @@ async function botTalk({ hub, bot, commands = ['!sellcheck'], sell = false, keys
     }
     u.chat.removeListener('friendMessage', onMsg);
   } catch (e) { rec.error = String(e.message || e).slice(0, 200); }
-  finally { farm.closeSession(s); botSales.push(rec); if (botSales.length > 2000) botSales.splice(0, botSales.length - 2000); writeJson(BOTS_FILE, botSales); }
+  finally { sessClose(s); botSales.push(rec); if (botSales.length > 2000) botSales.splice(0, botSales.length - 2000); writeJson(BOTS_FILE, botSales); }
   { const txt = rec.chat.filter((x) => x.startsWith('бот')).join('\n'), part = txt.split(/You can sell/i)[1] || '', k = /([\d.]+)\s*sets? for 1 TF2 Key/i.exec(part), g = /1 set for (\d+)\s*GEMS/i.exec(part);
     if (k) { exitState.rates[String(bot)] = { at: Date.now(), setsPerKey: Number(k[1]), gemsPerSet: g ? Number(g[1]) : 0 }; saveExit(); } }
   log(`Бот ${bot} (${rec.kind}) с хаба ${hub}: ${rec.error || (sell ? `отдано наборов ${rec.sets}, получено ключей ${rec.keys}, самоцветов ${rec.gems || 0}` : 'ответов ' + rec.chat.filter((x) => x.startsWith('бот')).length)}`);
@@ -3597,14 +3643,15 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/seller/set') { const st = sellerCfg(); if (typeof body.on === 'boolean') st.on = body.on; if (body.everyMin >= 3) st.everyMin = Math.min(240, Number(body.everyMin)); if (body.minRub > 0) st.minRub = Number(body.minRub); if (body.undercutRub >= 0) st.undercutRub = Number(body.undercutRub); if (Array.isArray(body.appids)) st.appids = body.appids.map(Number).filter(Boolean); if (typeof body.keepSets === 'boolean') st.keepSets = body.keepSets; if (body.resume) st.pauseUntil = 0; saveExit(); out = { ...st }; }
       else if (u.pathname === '/api/conv/set') { const cv = convCfg(); cv.on = !!body.on; if (cv.on) { sellerCfg().on = true; cv.lastResume = 0; } saveExit(); log(`Конвейер ${cv.on ? 'включён' : 'выключен'}`); out = { ...cv, hub: !!exitState.hub }; }
       else if (u.pathname === '/api/conv/accept') out = await hubAccept();
-      else if (u.pathname === '/api/seller/run') { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; }
+      else if (u.pathname === '/api/seller/run') { if (body.dry) out = await sellerRound({ dry: true }); else { sellerRound({ reset: !!body.reset }).catch(() => {}); out = { ok: true }; } }
+      else if (u.pathname === '/api/sellwatch/many') out = await marketProbeMany(Math.min(10, Number(body.n) || 5));
       else if (u.pathname === '/api/seller/get') out = { cfg: sellerCfg(), busy: sellerBusy, log: (exitState.sellerLog || []).slice(-6), lots: Object.entries(exitState.lots || {}).map(([h, l]) => ({ h, price: l.price, n: l.ids ? l.ids.length : 0, done: !!l.done, tries: l.tries || 0, floor: !!l.floor })) };
       else if (u.pathname === '/api/hub/browser/open') { out = await hbOpen(); }
       else if (u.pathname === '/api/hub/browser/state') { out = await hbState(); if (out.isHub) { sellerCfg().pauseUntil = 0; saveExit(); } }
       else if (u.pathname === '/api/market/probe') out = await marketProbe();
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
       else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2, { relist: !!body.relist, undercutRub: Number(body.undercutRub) || 0 });
-      else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await farm.login(a0, hubOpts()); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { farm.closeSession(s0); } } }
+      else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await sessOpen(a0); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { sessClose(s0); } } }
       else if (u.pathname === '/api/hub/market') out = await hubMarket(String(body.login || ''));
       else if (u.pathname === '/api/hub/buy') out = await hubBuy(String(body.login || ''), Number(body.appid) || 753, String(body.hash || ''), Number(body.maxRub) || 0, Number(body.qty) || 1);
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });

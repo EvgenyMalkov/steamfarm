@@ -104,6 +104,7 @@ const GUARDS = [
   { kind: 'buy', re: /\/market\/(createbuyorder|cancelbuyorder|buylisting)/, gap: 4000, jitter: 1500, perHour: 60, breaker: 30 * 60000 },
   { kind: 'conf', re: /\/mobileconf\/getlist/, gap: 10000, jitter: 1000, perHour: 0, breaker: 0 },
   { kind: 'trade', re: /\/tradeoffer\/new\/send/, gap: 5000, jitter: 2000, perHour: 60, breaker: 20 * 60000 },
+  { kind: 'accept', re: /\/tradeoffer\/\d+\/(accept|decline|cancel)/, gap: 3000, jitter: 1000, perHour: 400, breaker: 20 * 60000 },
   { kind: 'inv', re: /\/inventory\//, gap: 4000, jitter: 500, perHour: 0, breaker: 0 },
   { kind: 'web', re: /^https:\/\/(steamcommunity\.com|store\.steampowered\.com)\//, gap: 300, jitter: 0, perHour: 0, breaker: 0 },
 ];
@@ -134,6 +135,16 @@ function guardAfter(url, opts, status) {
   if (!g || !g.breaker || opts.noGuard) return;
   if (status === 429) { guard.open.set(g.kind, Date.now() + g.breaker); guard.trips.push({ at: Date.now(), kind: g.kind }); if (guard.trips.length > 100) guard.trips.shift(); }
   else if (status === 200 && opts.probe) guard.open.delete(g.kind);      // дозор увидел, что Steam снова принимает
+}
+setInterval(() => { const now = Date.now(); for (const [k, t] of guard.last) if (now - t > 2 * 3600000) guard.last.delete(k); for (const [k, h] of guard.hour) { const f = h.filter((t) => now - t < 3600000); if (f.length) guard.hour.set(k, f); else guard.hour.delete(k); } }, 15 * 60000).unref();
+// Входы: как LoginLimiterDelay в ASF — один аккаунт входит не чаще раза в 15 секунд, с одного адреса входы идут с шагом 3 секунды.
+const loginLast = new Map();
+async function loginGate(acc) {
+  const now = Date.now(), ka = 'a:' + acc.login, kp = 'p:' + (acc.proxy || 'direct');
+  const at = Math.max(now, (loginLast.get(ka) || 0) + 15000, (loginLast.get(kp) || 0) + 3000);
+  loginLast.set(ka, at); loginLast.set(kp, at);
+  if (loginLast.size > 60000) for (const [k, t] of loginLast) if (now - t > 600000) loginLast.delete(k);
+  if (at > now) await sleep(at - now);
 }
 const guardState = () => ({ paused: Object.fromEntries([...guard.open].filter(([, t]) => t > Date.now())), trips: guard.trips.slice(-10) });
 
@@ -251,7 +262,11 @@ async function fetchDrops(steamid, cookie, proxy) {
  * Вход в аккаунт. Возвращает {user, steamid, cookie, refreshToken}.
  * opts: {dataDir, timeoutSec}
  */
-function login(acc, opts, useToken = true) {
+async function login(acc, opts, useToken = true) {
+  await loginGate(acc);
+  return loginRaw(acc, opts, useToken);
+}
+function loginRaw(acc, opts, useToken = true) {
   return new Promise((resolve, reject) => {
     const o = { autoRelogin: !!opts.prime, dataDirectory: opts.dataDir };   // в долгом фарме купленных игр — входить заново самому
     if (acc.proxy) { noteProxyHost(acc.proxy); o[/^socks/i.test(acc.proxy) ? 'socksProxy' : 'httpProxy'] = acc.proxy; }
