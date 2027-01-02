@@ -2372,6 +2372,52 @@ async function hubInfo(login, opts = {}) {
     return out;
   } finally { farm.closeSession(s); }
 }
+/** продать карточки хаба на площадке по цене самого дешёвого лота (не ниже minRub); appids пуст — все карточки. keepSets — не трогать столько полных наборов NukGames */
+async function hubSell(login, appids = [], minRub = 2) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  const s = await farm.login(acc, hubOpts());
+  try {
+    if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    const ids = appids.length ? appids : [...new Set((await ops.getCards(s, acc)).map((c) => c.appid))];
+    const r = await ops.sellCards(s, acc, ids, { currencyId: 5, minBuyerPrice: Math.round(minRub * 100) });
+    const out = { listed: r.listed, expected: r2(r.expected / 100), skipped: r.skipped, confirmed: r.confirmed, found: r.found };
+    exitState.sale = { at: Date.now(), ...out }; saveExit();
+    log(`Хаб ${login}: выставлено карточек ${out.listed} на ${out.expected} ₽, пропущено ${out.skipped}`);
+    return out;
+  } finally { farm.closeSession(s); }
+}
+/** состояние хаба на площадке: баланс кошелька и сколько лотов ещё висит */
+async function hubMarket(login) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  const s = await farm.login(acc, hubOpts());
+  try {
+    await farm.sleep(2500);      // кошелёк приходит вскоре после входа
+    const w = s.user.wallet || {}, lots = await ops.activeListingsCount(s, acc);
+    if (w.balance != null && acc.wallet) acc.wallet.balance = w.balance;
+    return { balance: w.balance, lots, sale: exitState.sale || null };
+  } finally { farm.closeSession(s); }
+}
+/** купить на кошелёк хаба товар площадки (мешок самоцветов, ключ TF2) не дороже maxRub за штуку, qty штук подряд */
+async function hubBuy(login, appid, hash, maxRub, qty = 1) {
+  const acc = accounts.find((a) => a.login === login);
+  if (!acc) return { error: 'нет такого аккаунта' };
+  if (!(maxRub > 0) || !(qty >= 1 && qty <= 10)) return { error: 'нужны maxRub и qty от 1 до 10' };
+  if (Number(appid) !== 753) return { error: 'пока покупаются только предметы Steam (753): мешок самоцветов' };
+  const s = await farm.login(acc, hubOpts());
+  const out = { bought: 0, notes: [] };
+  try {
+    for (let i = 0; i < qty; i++) {
+      const b = await ops.buyCommodity(s, acc, hash, Math.round(maxRub * 100), 5, { getBalance: () => (s.user.wallet ? s.user.wallet.balance : null) });
+      if (b.bought) out.bought++; else { out.notes.push(b.note || 'не куплено'); break; }
+      await farm.sleep(2500);
+    }
+    log(`Хаб ${login}: куплено «${hash}» ${out.bought} из ${qty}, не дороже ${maxRub} ₽`);
+    return out;
+  } catch (e) { out.error = String(e.message || e).slice(0, 200); return out; }
+  finally { farm.closeSession(s); }
+}
 /** собрать карточки игр appids с аккаунтов logins (или со всех) на хаб */
 async function hubCollect(login, appids, logins, limit, subs = []) {
   if (subs.length) logins = [...new Set([...(logins || []), ...tests.filter((x) => subs.includes(x.subid)).flatMap((x) => x.logins || [])])].filter((l) => l !== login);      // аккаунты прошлых запусков этих наборов
@@ -3194,6 +3240,9 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
+      else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2);
+      else if (u.pathname === '/api/hub/market') out = await hubMarket(String(body.login || ''));
+      else if (u.pathname === '/api/hub/buy') out = await hubBuy(String(body.login || ''), Number(body.appid) || 753, String(body.hash || ''), Number(body.maxRub) || 0, Number(body.qty) || 1);
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });
       else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0, (body.subs || []).map(Number));
       else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, gemsPerSet: Number(body.gemsPerSet) || 0, minGems: Number(body.minGems) || 0, maxCards: Number(body.maxCards) || 0, waitSec: Number(body.waitSec) || 90 });

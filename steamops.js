@@ -65,7 +65,19 @@ async function getCards(s, acc) {
 }
 
 /** Минимальная цена лота для покупателя, в минимальных единицах валюты currencyId; null — лотов нет */
-async function lowestPrice(hash, currencyId, acc) {
+async function lowestPrice(hash, currencyId, acc, s = null) {
+  // С сессией аккаунта спрашиваем стакан заявок: его Steam программе отдаёт, а прежний адрес цены отвечает 429. Цены — в валюте кошелька.
+  if (s && s.cookie) {
+    try {
+      const r = await httpRequest('https://steamcommunity.com/market/orderbook?q=Load&qp=' + encodeURIComponent(JSON.stringify([753, hash])), { cookie: s.cookie, proxy: acc.proxy, timeout: 15000 });
+      const j = tryJson(r.body), d = j && j.data && j.data.data;
+      if (r.status === 200 && d && Number(d.eCurrency) === Number(currencyId)) {
+        const low = Number(d.amtMinSellOrder) || 0;
+        lastInfo.set(hash, { low: low || null, median: null, volume: 0, lots: Number(d.cSellOrders) || 0, bid: Number(d.amtMaxBuyOrder) || 0 });
+        return low || null;
+      }
+    } catch { /* ниже — прежний способ */ }
+  }
   const r = await httpRequest(`https://steamcommunity.com/market/priceoverview/?appid=753&currency=${currencyId}&market_hash_name=${encodeURIComponent(hash)}`, { proxy: acc.proxy });
   if (r.status === 429) throw new Error('площадка: слишком частые запросы (429)');
   const j = tryJson(r.body);
@@ -141,7 +153,7 @@ async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeO
   const byApp = {};   // appid → {n, sum}: что выставлено, для учёта продаж
   for (const c of cards) {
     if (shouldStop && shouldStop()) break;
-    if (!prices.has(c.hash)) { prices.set(c.hash, await lowestPrice(c.hash, currencyId, acc)); await sleep(3500); }   // площадка режет частые запросы цены
+    if (!prices.has(c.hash)) { prices.set(c.hash, await lowestPrice(c.hash, currencyId, acc, s)); await sleep(2000); }   // площадка режет частые запросы цены
     const low = prices.get(c.hash);
     if (low == null) { skipped++; continue; }                 // лотов нет — цену взять неоткуда, не продаём вслепую
     const buyer = Math.max(low, minBuyerPrice);
