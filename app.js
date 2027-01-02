@@ -2391,15 +2391,21 @@ async function hubProbe(login, url, find = [], opt = {}) {
   } finally { farm.closeSession(s); }
 }
 /** продать карточки хаба на площадке по цене самого дешёвого лота (не ниже minRub); appids пуст — все карточки. keepSets — не трогать столько полных наборов NukGames */
-async function hubSell(login, appids = [], minRub = 2) {
+async function hubSell(login, appids = [], minRub = 2, opt = {}) {
   const acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'нет такого аккаунта' };
   const s = await farm.login(acc, hubOpts());
   try {
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
+    let removed = 0, had = 0;
+    if (opt.relist) {      // снять свои лоты и выставить заново: так лоты встают впереди очереди
+      const mine = await ops.myListings(s, acc); had = mine.length;
+      for (const l of mine) { if (await ops.removeListing(s, acc, l.id).catch(() => false)) removed++; await farm.sleep(700); }
+      await farm.sleep(4000);
+    }
     const ids = appids.length ? appids : [...new Set((await ops.getCards(s, acc)).map((c) => c.appid))];
-    const r = await ops.sellCards(s, acc, ids, { currencyId: 5, minBuyerPrice: Math.round(minRub * 100) });
-    const out = { listed: r.listed, expected: r2(r.expected / 100), skipped: r.skipped, confirmed: r.confirmed, found: r.found };
+    const r = await ops.sellCards(s, acc, ids, { currencyId: 5, minBuyerPrice: Math.round(minRub * 100), undercut: Math.max(0, Math.round((opt.undercutRub || 0) * 100)) });
+    const out = { hadLots: had, removed, listed: r.listed, expected: r2(r.expected / 100), skipped: r.skipped, confirmed: r.confirmed, found: r.found };
     exitState.sale = { at: Date.now(), ...out }; saveExit();
     log(`Хаб ${login}: выставлено карточек ${out.listed} на ${out.expected} ₽, пропущено ${out.skipped}`);
     return out;
@@ -3259,7 +3265,8 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
       else if (u.pathname === '/api/hub/probe') out = await hubProbe(String(body.login || ''), String(body.url || ''), Array.isArray(body.find) ? body.find.map(String) : [], body.opt || {});
-      else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2);
+      else if (u.pathname === '/api/hub/sell') out = await hubSell(String(body.login || ''), (body.appids || []).map(Number), Number(body.minRub) || 2, { relist: !!body.relist, undercutRub: Number(body.undercutRub) || 0 });
+      else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await farm.login(a0, hubOpts()); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { farm.closeSession(s0); } } }
       else if (u.pathname === '/api/hub/market') out = await hubMarket(String(body.login || ''));
       else if (u.pathname === '/api/hub/buy') out = await hubBuy(String(body.login || ''), Number(body.appid) || 753, String(body.hash || ''), Number(body.maxRub) || 0, Number(body.qty) || 1);
       else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });

@@ -145,7 +145,7 @@ async function confirmAll(s, acc) {
  * Продать карточки игр appids. Цена — текущий минимальный лот, но не ниже minBuyerPrice.
  * Возвращает {listed, expected (сколько придёт на кошелёк, мин. единицы), skipped, confirmed}
  */
-async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeOnly = false, onState, shouldStop } = {}) {
+async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeOnly = false, undercut = 0, onState, shouldStop } = {}) {
   const want = new Set(appids.map(Number));
   const cards = (await getCards(s, acc)).filter((c) => want.has(c.appid) && c.marketable);
   const prices = new Map();
@@ -156,7 +156,7 @@ async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeO
     if (!prices.has(c.hash)) { prices.set(c.hash, await lowestPrice(c.hash, currencyId, acc, s)); await sleep(2000); }   // площадка режет частые запросы цены
     const low = prices.get(c.hash);
     if (low == null) { skipped++; continue; }                 // лотов нет — цену взять неоткуда, не продаём вслепую
-    const buyer = Math.max(low, minBuyerPrice);
+    const buyer = Math.max(low - undercut, minBuyerPrice);      // undercut — на сколько дешевле самого дешёвого лота встать, чтобы уйти первым
     let receive = sellerGets(buyer);
     if (wholeOnly) receive = Math.floor(receive / 100) * 100;      // валюта без копеек: Steam принимает только целые суммы
     if (receive < 1) { skipped++; continue; }
@@ -167,10 +167,32 @@ async function sellCards(s, acc, appids, { currencyId, minBuyerPrice = 3, wholeO
     await sleep(1500);
   }
   let confirmed = 0;
-  if (needConf) { if (onState) onState('подтверждаю лоты'); await sleep(2000); confirmed = (await confirmAll(s, acc)).done; }
+  if (needConf) {
+    if (onState) onState('подтверждаю лоты'); await sleep(2000);
+    for (let i = 0; i < 4 && confirmed < listed; i++) { const c = await confirmAll(s, acc); confirmed += c.done; if (!c.total) break; await sleep(2500); }      // список подтверждений приходит порциями
+  }
   return { listed, expected, skipped, confirmed, found: cards.length, byApp, liq: liquidity(cards) };
 }
 
+/**
+ * Свои лоты на площадке. Отдельные адреса списка лотов программе отвечают 429, но главная страница площадки открывается
+ * и несёт в себе те же данные — читаем их оттуда. Возвращает [{id, assetid, classid, price (продавцу, мин. единицы), status, active}].
+ */
+async function myListings(s, acc) {
+  const r = await httpRequest('https://steamcommunity.com/market/', { cookie: s.cookie, proxy: acc.proxy, timeout: 40000 });
+  if (r.status !== 200) throw new Error('страница площадки: HTTP ' + r.status);
+  const text = String(r.body || '').replace(/\\+"/g, '"'), out = new Map();
+  const re = /"listing":\{"listingid":"(\d+)"[\s\S]{0,200}?"asset":\{[^}]{0,200}?"id":"(\d+)"[^}]{0,120}?"classid":"(\d+)"[\s\S]{0,400}?"price":"(\d+)"[\s\S]{0,400}?"status":(\d+),"active":(true|false)/g;
+  let m;
+  while ((m = re.exec(text))) if (!out.has(m[1])) out.set(m[1], { id: m[1], assetid: m[2], classid: m[3], price: Number(m[4]), status: Number(m[5]), active: m[6] === 'true' });
+  return [...out.values()];
+}
+/** снять свой лот с площадки */
+async function removeListing(s, acc, id) {
+  const r = await httpRequest('https://steamcommunity.com/market/removelisting/' + id, { cookie: s.cookie, proxy: acc.proxy, timeout: 20000,
+    headers: { Referer: 'https://steamcommunity.com/market/', Origin: 'https://steamcommunity.com', 'X-Requested-With': 'XMLHttpRequest' }, form: { sessionid: cookieVal(s.cookie, 'sessionid') } });
+  return r.status === 200;
+}
 /** Сколько лотов аккаунта ещё висит на площадке (новый протокол площадки); null — не удалось узнать */
 async function activeListingsCount(s, acc) {
   try {
