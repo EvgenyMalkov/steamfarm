@@ -142,16 +142,18 @@ async function confAccept(s, acc, c) {
  * Номер лота Steam при выставлении не сообщает, но он есть в подтверждении: выставляем одно название за раз,
  * и все новые подтверждения «лот площадки» — это наши лоты. Возвращает {listed, ids, confirmed}.
  */
-async function sellSame(s, acc, cards, receive) {
-  const before = new Set((await confList(s, acc).catch(() => [])).map((c) => String(c.id)));
+async function sellSame(s, acc, cards, receive, known = null) {
+  // known — номера подтверждений, уже виденных в этом круге: список подтверждений Steam отдаёт неохотно, лишний раз его не спрашиваем
+  const before = known || new Set((await confList(s, acc).catch(() => [])).map((c) => String(c.id)));
   let listed = 0, need = false;
   for (const c of cards) { const r = await sellItem(s, acc, c.assetid, receive); listed++; need = need || r.needsConfirmation; await sleep(1200); }
   const ids = []; let confirmed = 0;
   if (need) {
-    for (let round = 0; round < 3 && confirmed < listed; round++) {
-      await sleep(1800);
-      const fresh = (await confList(s, acc)).filter((c) => !before.has(String(c.id)) && Number(c.type) === 3);
-      if (!fresh.length) continue;
+    for (let round = 0; round < 4 && confirmed < listed; round++) {
+      await sleep(round ? 9000 : 2500);      // отказ списка — признак частых запросов, ждём дольше
+      let list = null;
+      try { list = await confList(s, acc); } catch { continue; }
+      const fresh = list.filter((c) => !before.has(String(c.id)) && Number(c.type) === 3);
       for (const c of fresh) { before.add(String(c.id)); if (c.creator_id) ids.push(String(c.creator_id)); if (await confAccept(s, acc, c)) confirmed++; await sleep(350); }
     }
   }

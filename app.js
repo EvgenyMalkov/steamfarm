@@ -2378,7 +2378,7 @@ async function hubInfo(login, opts = {}) {
 // на undercutRub дешевле самого дешёвого чужого, но не ниже minRub и не чаще maxTries раз. Номера лотов ведёт сам (exit.json).
 const SELLER_DEF = { on: false, everyMin: 10, minRub: 2, undercutRub: 0.01, maxTries: 6, appids: [], last: 0 };
 let sellerBusy = false;
-const sellerCfg = () => (exitState.seller = { ...SELLER_DEF, ...(exitState.seller || {}) });
+const sellerCfg = () => { if (!exitState.seller) exitState.seller = {}; for (const [k, v] of Object.entries(SELLER_DEF)) if (exitState.seller[k] === undefined) exitState.seller[k] = Array.isArray(v) ? [] : v; return exitState.seller; };      // один и тот же объект, иначе отметка о круге теряется
 async function sellerRound(opt = {}) {
   const st = sellerCfg(), login = exitState.hub, acc = accounts.find((a) => a.login === login);
   if (!acc) return { error: 'хаб не выбран' };
@@ -2402,6 +2402,17 @@ async function sellerRound(opt = {}) {
       for (const h of Object.keys(lots)) delete lots[h];
       await farm.sleep(4000);
     }
+    // Лоты, зависшие без подтверждения (прошлый круг оборвался), снимаем: их номера известны из подтверждений, а названия — нет.
+    let known = new Set();
+    for (let i = 0; i < 3; i++) {
+      try {
+        const confs = await ops.confList(s, acc); known = new Set(confs.map((c) => String(c.id)));
+        let stuck = 0;
+        for (const c of confs) if (Number(c.type) === 3 && c.creator_id) { if (await ops.removeListing(s, acc, String(c.creator_id)).catch(() => false)) { stuck++; round.removed++; } await farm.sleep(500); }
+        if (stuck) await farm.sleep(4000);
+        break;
+      } catch { await farm.sleep(9000); }
+    }
     const group = (cards) => { const g = {}; for (const c of cards) if (c.marketable && want.has(c.appid)) (g[c.hash] = g[c.hash] || []).push(c); return g; };
     let inv = group(await ops.getCards(s, acc));
     const hashes = [...new Set([...Object.keys(lots).filter((h) => !lots[h].done), ...Object.keys(inv)])], lows = new Map(), todo = new Map();
@@ -2410,8 +2421,11 @@ async function sellerRound(opt = {}) {
       const low = await ops.lowestPrice(h, 5, acc, s).catch(() => null); lows.set(h, low); round.checked++;
       await farm.sleep(1200);
       const L = lots[h], d = ops.sellerDecision(low, L, rule);
-      if (d.act === 'sold') { L.done = true; L.soldAt = Date.now(); round.sold += L.ids.length; }
-      else if (d.act === 'hold') { if (L && L.ids && L.ids.length && !L.done) round.held += L.ids.length; }
+      if (d.act === 'sold') {      // наших лотов по нашей цене не видно; верим только со второго круга подряд — цена могла моргнуть
+        L.gone = (L.gone || 0) + 1;
+        if (L.gone >= 2) { L.done = true; L.soldAt = Date.now(); round.sold += L.ids.length; } else round.held += L.ids.length;
+      }
+      else if (d.act === 'hold') { if (L && L.ids && L.ids.length && !L.done) { round.held += L.ids.length; L.gone = 0; } }
       else if (d.act === 'floor') { round.floor += L.ids.length; L.floor = true; }
       else if (d.act === 'relist') {
         for (const id of L.ids) { if (await ops.removeListing(s, acc, id).catch(() => false)) round.removed++; await farm.sleep(500); }
@@ -2425,9 +2439,13 @@ async function sellerRound(opt = {}) {
       if (!cards.length) continue;
       const receive = ops.sellerGets(price);
       if (receive < 1) continue;
-      const r = await ops.sellSame(s, acc, cards, receive);
+      let r;
+      try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) { round.note = String(e.message || e).slice(0, 120); continue; }      // одно название не удалось — остальные продолжаем
       const L = lots[h] || (lots[h] = { tries: 0 }), was = L.ids && !L.done ? L.ids : [];
-      L.price = ops.buyerPays(receive); L.receive = receive; L.ids = [...was, ...r.ids]; L.done = false; L.floor = false; L.at = Date.now(); L.n = L.ids.length;
+      // Точную цену покупателя Steam считает сам; сверяемся со стаканом сразу после выставления, иначе следующая проверка примет округление за «ушло».
+      await farm.sleep(1500);
+      const calc = ops.buyerPays(receive), seen = await ops.lowestPrice(h, 5, acc, s).catch(() => null);
+      L.price = seen != null && Math.abs(seen - calc) <= 2 ? seen : calc; L.receive = receive; L.ids = [...was, ...r.ids]; L.done = false; L.floor = false; L.gone = 0; L.at = Date.now(); L.n = L.ids.length;
       if (was.length || L.tries) round.relisted += r.listed; else round.listed += r.listed;
       if (r.ids.length < r.listed) round.note = 'не у всех лотов известен номер';
     }
