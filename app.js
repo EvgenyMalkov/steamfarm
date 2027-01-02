@@ -66,6 +66,7 @@ const DEFAULTS = {
   updateBranch: 'main',
   cardScouts: 4,            // сколько аккаунтов одновременно спрашивают площадку при сборе цен карточек
   cardsEveryHours: 6,       // как часто самим собирать цены и продажи карточек с площадки; 0 — только по кнопке
+  tgEvents: 1,              // 1 — слать в Telegram ленту событий (покупки, карточки, продажи, обмены), 0 — только скидки
   tgToken: '', tgChat: '',  // оповещения в Telegram: ключ своего бота и номер чата; пусто — не слать
   updateToken: '',          // ключ на чтение — нужен, только если репозиторий закрытый
   retryRounds: 2,           // сколько раз в конце задания повторять аккаунты, у которых Steam или прокси не ответили (каждый раз через другой прокси)
@@ -193,6 +194,7 @@ function log(...a) {
   console.log(line);
   logLines.push(line); if (logLines.length > 500) logLines.shift();
   try { fs.appendFileSync(path.join(DATA, 'farm.log'), line + '\n'); } catch { /* */ }
+  try { const t = a.join(' '); if (typeof FEED_LOG !== 'undefined' && FEED_LOG.some((re) => re.test(t))) notify('ℹ️ ' + t.replace(/(Хаб |хаба )(\S+)/g, (m, p, l) => p + maskLogin(l.replace(/:$/, '')) + (l.endsWith(':') ? ':' : '')).slice(0, 400)); } catch { /* лента не должна ломать журнал */ }
 }
 
 // ---------------- импорт ----------------
@@ -799,6 +801,7 @@ async function testWorker(t, acc, me) {
         if (acc.wallet) acc.wallet.balance = r2(acc.wallet.balance - paid);
         if (acc.salesBal != null) acc.salesBal = r2(acc.salesBal - paid);
         addLedger(acc, -paid, acc.wallet ? acc.wallet.balance : null, 'buy', `покупка «${pk.name}»`);
+        { const d = feedToday(); d.spent += paid; d.bought++; notify(`🛒 Куплен «${pk.name}» на ${maskLogin(acc.login)}: −${r2(paid)} ₽, на кошельке ${acc.wallet ? r2(acc.wallet.balance) : '—'} ${wc}`); }
         await farm.sleep(8000);                                                          // игре нужно несколько секунд, чтобы появиться на аккаунте
       }
     }
@@ -810,7 +813,7 @@ async function testWorker(t, acc, me) {
       if (mine && mine.size) { const keep = t.appids.filter((id) => mine.has(Number(id)) || justBought.has(Number(id))); if (keep.length) opts.onlyApps = keep; }
     }
     opts.fast = (t.fast || []).includes(acc.login);      // опыт: «быстрый» режим фарма на части аккаунтов
-    opts.onDrop = (n) => { res.dropped = n; res.dropLog = (res.dropLog || []).concat(Date.now()).slice(-40); };
+    opts.onDrop = (n) => { const add = Math.max(0, n - (res.dropped || 0)); res.dropped = n; res.dropLog = (res.dropLog || []).concat(Date.now()).slice(-40); if (add) { feedDrops.cards += add; feedDrops.accs.add(acc.login); feedToday().drops += add; } };
     const f = await farm.farmSession(s, acc, opts);
     res.dropped = f.dropped; saveTests();
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
@@ -1854,6 +1857,31 @@ async function tgSend(text) {
     return j && j.ok ? { ok: true } : { error: 'Telegram ответил: ' + ((j && j.description) || 'HTTP ' + r.status) };
   } catch (e) { return { error: 'Telegram недоступен: ' + (e.message || e) }; }
 }
+// ---------- лента событий в Telegram ----------
+// Всё, что происходит с деньгами и карточками, копится в очередь и уходит одним сообщением раз в 20 секунд, чтобы не сыпать по строке.
+const feedQ = []; let feedDrops = { cards: 0, accs: new Set(), since: Date.now() }, feedDay = { day: '', spent: 0, bought: 0, drops: 0, sold: 0, collected: 0 };
+const maskLogin = (l) => { const t = String(l || ''); return t.length > 3 ? t.slice(0, 3) + '***' : '***'; };
+const feedToday = () => { const d = new Date().toLocaleDateString('ru-RU'); if (feedDay.day !== d) feedDay = { day: d, spent: 0, bought: 0, drops: 0, sold: 0, collected: 0 }; return feedDay; };
+function notify(text) {
+  if (!CFG.tgToken || !CFG.tgChat || CFG.tgEvents === 0) return;
+  if (feedQ.length < 60 && feedQ[feedQ.length - 1] !== text) feedQ.push(text);
+}
+setInterval(async () => {
+  if (feedDrops.cards && Date.now() - feedDrops.since >= 30 * 60000) {      // выпавшие карточки — сводкой раз в полчаса
+    notify(`🃏 Выбито карточек: ${feedDrops.cards} на ${feedDrops.accs.size} акк. за ${Math.round((Date.now() - feedDrops.since) / 60000)} мин`);
+    feedDrops = { cards: 0, accs: new Set(), since: Date.now() };
+  }
+  if (!feedQ.length) return;
+  const part = feedQ.splice(0, 25), r = await tgSend(part.join('\n'));
+  if (r.error) console.log('Telegram: ' + r.error);
+}, 20000);
+setInterval(() => {      // итог дня в 21:00 по времени компьютера
+  const now = new Date(), d = feedToday();
+  if (now.getHours() !== 21 || now.getMinutes() > 1 || d.sent) return;
+  d.sent = true;
+  notify(`📊 Итог дня ${d.day}\nКуплено наборов: ${d.bought} на ${r2(d.spent)} ₽\nВыбито карточек: ${d.drops}\nСобрано на хаб: ${d.collected}\nПришло с продаж: ${r2(d.sold)} ₽\nБаланс хаба: ${exitState.hub ? ((accounts.find((a) => a.login === exitState.hub) || {}).wallet || {}).balance ?? '—' : '—'} ₽`);
+}, 60000);
+const FEED_LOG = [/ — завершено: /, /^Хаб /, /^Бот /, /^Опрос ботов/, /^Обновлено до/, /остановлен/i];
 /** после сбора рынка: отправить изменения, появившиеся с прошлой отправки */
 async function notifyNews() {
   const d = readJson(path.join(DIR, 'public', 'data.json'), null), since = CFG.newsSentAt || 0;
@@ -2432,6 +2460,7 @@ async function sellerRound(opt = {}) {
         L.ids = []; L.tries = (L.tries || 0) + 1; pulled = true; todo.set(h, d.price);
       }
       if (d.act === 'list' && inv[h]) todo.set(h, d.price);
+      if ((d.act === 'hold' || d.act === 'floor') && inv[h] && L && L.price) todo.set(h, L.price);      // отставшие карточки этого названия (не подтвердились в прошлый раз) ставим по нашей же цене
     }
     if (pulled) { await farm.sleep(5000); inv = group(await ops.getCards(s, acc)); }      // снятые карточки возвращаются в инвентарь
     for (const [h, price] of todo) {
@@ -2440,7 +2469,12 @@ async function sellerRound(opt = {}) {
       const receive = ops.sellerGets(price);
       if (receive < 1) continue;
       let r;
-      try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) { round.note = String(e.message || e).slice(0, 120); continue; }      // одно название не удалось — остальные продолжаем
+      try { r = await ops.sellSame(s, acc, cards, receive, known); } catch (e) {
+        round.note = String(e.message || e).slice(0, 120);
+        if (/429/.test(round.note)) { st.pauseUntil = Date.now() + 60 * 60000; round.note += ' — Steam просит подождать, продавец на паузе на час'; break; }      // дальше стучаться бессмысленно и вредно
+        continue;      // одно название не удалось — остальные продолжаем
+      }
+      if (r.confirmed < r.listed) { round.unconfirmed = (round.unconfirmed || 0) + (r.listed - r.confirmed); round.note = `не подтверждено лотов: ${round.unconfirmed} — снимутся и встанут заново в следующем круге`; }
       const L = lots[h] || (lots[h] = { tries: 0 }), was = L.ids && !L.done ? L.ids : [];
       // Точную цену покупателя Steam считает сам; сверяемся со стаканом сразу после выставления, иначе следующая проверка примет округление за «ушло».
       await farm.sleep(1500);
@@ -2461,11 +2495,15 @@ async function sellerRound(opt = {}) {
     round.openRub = r2(Object.values(lots).filter((l) => !l.done).reduce((n, l) => n + (l.ids ? l.ids.length : 0) * (l.receive || 0), 0) / 100);
     (exitState.sellerLog = exitState.sellerLog || []).push(round); if (exitState.sellerLog.length > 300) exitState.sellerLog.splice(0, exitState.sellerLog.length - 300);
     saveExit();
+    { const prev = (exitState.sellerLog || []).slice(-2)[0], was = prev && prev.balance != null ? prev.balance : null;
+      if (round.balance != null && was != null && round.balance > was + 0.001) { feedToday().sold += round.balance - was; notify(`💰 Продано с хаба: +${r2(round.balance - was)} ₽, баланс ${r2(round.balance)} ₽, лотов осталось ${round.open}`); }
+      if (round.relisted || round.listed) notify(`🏷 Хаб: выставлено ${round.listed}, перевыставлено ${round.relisted}, ждём ${round.openRub} ₽ за ${round.open} лотов`);
+      if (round.note) notify(`⚠️ Продавец: ${round.note}`); }
     log(`Умный продавец: проверено ${round.checked}, стоят первыми ${round.held}, перевыставлено ${round.relisted}, выставлено ${round.listed}, ушло ${round.sold}, на полу ${round.floor}, баланс ${round.balance ?? '—'} ₽${round.note ? ' · ' + round.note : ''}`);
   }
   return round;
 }
-setInterval(() => { const st = sellerCfg(); if (st.on && exitState.hub && !sellerBusy && Date.now() - (st.last || 0) >= st.everyMin * 60000) sellerRound().catch(() => {}); }, 60000);
+setInterval(() => { const st = sellerCfg(); if (st.on && exitState.hub && !sellerBusy && Date.now() >= (st.pauseUntil || 0) && Date.now() - (st.last || 0) >= st.everyMin * 60000) sellerRound().catch(() => {}); }, 60000);
 /** блок «умный продавец» для главной страницы */
 function sellerBlock() {
   const st = sellerCfg(), logs = (exitState.sellerLog || []).slice(-8).reverse(), lots = Object.values(exitState.lots || {});
@@ -3283,7 +3321,7 @@ ${updatePanel()}
 <form onsubmit="const d={};for(const e of this.elements)if(e.name)d[e.name]=e.value;post('/api/settings',d);return false">
 ${SETTINGS.map(([title, items]) => `<div class="panel"${title === 'Рынок и расчёт' ? ' id="model"' : ''}><h3>${title}</h3><div class="sgrid">${items.map(([k, label, hint, min, max, step]) => field(label, `<input name="${k}" type="number" min="${min}" max="${max}" step="${step || 1}" value="${esc(CFG[k])}" required>` + (hint ? `<small>${hint}</small>` : '')).replace('<label', '<label')).join('')}
 ${title === 'Деньги' ? field('Валюта кошельков', `<select name="walletCurrency">${Object.keys(CURRENCIES).map((c) => `<option${c === CFG.walletCurrency ? ' selected' : ''}>${c}</option>`).join('')}</select>`) : ''}</div></div>`).join('')}
-<div class="panel" id="tg"><h3>Оповещения в Telegram</h3><p class="mut" style="margin:0 0 8px">Когда набор уходит в скидку от 75%, дешевеет или впервые становится выгодным, программа пишет в Telegram. Создай бота у @BotFather, вставь его ключ и номер своего чата (его покажет @userinfobot), затем напиши боту любое сообщение. Ключ хранится только в файле настроек на этом компьютере.</p>
+<div class="panel" id="tg"><h3>Оповещения в Telegram</h3><p class="mut" style="margin:0 0 8px">Сюда же идёт лента событий: покупки наборов, выбитые карточки (сводкой раз в полчаса), сборы на хаб, выставление и продажи, обмены с ботами, ошибки и итог дня в 21:00. Когда набор уходит в скидку от 75%, дешевеет или впервые становится выгодным, программа пишет в Telegram. Создай бота у @BotFather, вставь его ключ и номер своего чата (его покажет @userinfobot), затем напиши боту любое сообщение. Ключ хранится только в файле настроек на этом компьютере.</p>
 <div class="sgrid">${field('Ключ бота', `<input name="tgToken" type="password" autocomplete="off" placeholder="${CFG.tgToken ? 'задан — оставь пустым, чтобы не менять' : '123456:ABC…'}">`)}${field('Номер чата', `<input name="tgChat" inputmode="numeric" value="${esc(CFG.tgChat)}" placeholder="например 123456789">`)}</div>
 <div class="form" style="margin-top:8px"><button type="button" onclick="post('/api/tg/test')">Отправить проверочное сообщение</button><span class="mut" style="padding-bottom:8px">сначала сохрани настройки</span></div></div>
 <div class="panel"><h3>Отслеживаемые игры</h3><p class="mut" style="margin:0 0 8px">По ним видно, на скольких аккаунтах игра уже есть. Одна игра в строке: номер игры в Steam, пробел, название.</p>
@@ -3351,6 +3389,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/collect') out = startCollect(String(body.url || ''), String(body.appid || ''), Number(body.limit) || 0);
       else if (u.pathname === '/api/sales') out = startSalesSync(false);
       else if (u.pathname === '/api/farm') out = startFarm(String(body.mode || 'scan'), Number(body.limit) || 0, body.login ? String(body.login) : '', Array.isArray(body.appids) ? body.appids.map(Number).filter(Boolean) : null, Number(body.minRub) || 0);
+      else if (u.pathname === '/api/tg/events') { CFG.tgEvents = body.on ? 1 : 0; writeJson(CFG_FILE, { ...DEFAULTS, ...readJson(CFG_FILE, {}), tgEvents: CFG.tgEvents }); if (body.test) notify('✅ Лента событий steamfarm подключена: сюда будут приходить покупки, выбитые карточки, сборы на хаб, продажи и обмены с ботами.'); out = { ok: true, tgEvents: CFG.tgEvents, ready: !!(CFG.tgToken && CFG.tgChat) }; }
       else if (u.pathname === '/api/tg/test') { const r = await tgSend('steamfarm: проверка связи. Оповещения о скидках будут приходить сюда.'); out = r.error ? r : { ok: true, msg: 'Сообщение отправлено — проверь Telegram' }; }
       else if (u.pathname === '/api/open') out = await openAccount(String(body.login || ''));
       else if (u.pathname === '/api/stop') { if (job) job.stop = true; }
