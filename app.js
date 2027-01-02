@@ -819,8 +819,8 @@ async function testWorker(t, acc, me) {
     acc.cardsFarmed = (acc.cardsFarmed || 0) + f.dropped;
     if (f.drops) { acc.drops = f.drops; acc.dropsLeft = f.drops.reduce((n, g) => n + g.remaining, 0); acc.dropsAt = Date.now(); acc.farmError = ''; }
     // Конвейер: аккаунт дофармил — карточки сразу уходят обменом на хаб, его сессия ещё открыта.
-    if (convOn() && !f.stopped && t.sell === false && acc.login !== exitState.hub) {
-      const hubAcc = accounts.find((a) => a.login === exitState.hub), to = hubAcc && hubAcc.tradeUrl ? ops.parseTradeUrl(hubAcc.tradeUrl) : null;
+    if (convOn() && !f.stopped && t.sell === false && !isHub(acc.login)) {
+      const hubAcc = hubFor(t.appids), to = hubAcc ? ops.parseTradeUrl(hubAcc.tradeUrl) : null;
       if (to) {
         state('отправляю карточки на хаб');
         try {
@@ -2341,9 +2341,10 @@ const botName = (id) => (CARD_BOTS.find((b) => b[0] === String(id)) || [])[1] ||
  * Опрос ботов одним входом хаба: каждому пишем команды и записываем ответ. Ничего не отдаём и не принимаем.
  * bots — номера SteamID64; пусто — top лучших по курсу из каталога плюс скупщики россыпи.
  */
-function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
-  const acc = accounts.find((a) => a.login === hub);
-  if (!acc) return { error: 'нет такого хаба' };
+function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'], hubs = [], missed = false, perHub = 12 }) {
+  const accs = (hubs.length ? hubs : [hub]).map((l) => accounts.find((a) => a.login === l)).filter(Boolean);
+  if (!accs.length) return { error: 'нет такого хаба' };
+  if (missed) bots = (survey.rows || []).filter((r) => /RateLimit|не принял|AccessDenied|Timeout/i.test(r.error || '')).map((r) => r.bot);
   if (survey.running) return { error: 'Опрос ботов уже идёт' };
   const list = bots.length ? bots.map(String).filter((x) => /^7656\d{13}$/.test(x)) : [...CARD_BOTS.filter((b) => b[3] > 0).sort((x, y) => x[3] - y[3]).slice(0, top), ...CARD_BOTS.filter((b) => !b[3])].map((b) => b[0]);
   if (!list.length) return { error: 'список ботов пуст' };
@@ -2352,18 +2353,29 @@ function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
   (async () => {
     let s = null;
     try {
+     const todo = list.slice();
+     for (const acc of accs) {
+      if (!todo.length) break;
+      if (s) { sessClose(s); s = null; }
       s = await sessOpen(acc);
       if (s.refreshToken) acc.refreshToken = s.refreshToken;
       const u = s.user, inbox = new Map();
+      let invites = 0, limited = false;
       u.chat.on('friendMessage', (m) => { try { const id = String(m.steamid_friend); if (!inbox.has(id)) inbox.set(id, []); inbox.get(id).push(String(m.message_no_bbcode || m.message || '').replace(/\s+/g, ' ').slice(0, 400)); } catch { /* */ } });
       await farm.sleep(4000);
       const isFriend = (id) => u.myFriends && u.myFriends[id] === 3;
-      for (const id of list) {
-        const meta = CARD_BOTS.find((b) => b[0] === id) || [id, id, 0, 0], row = { bot: id, name: meta[1], buy: meta[3], at: Date.now(), reply: [], error: '' };
+      for (const id of todo.slice()) {
+        // заявок в друзья с одного хаба — не больше perHub за опрос и с шагом 20 секунд; упёрлись в лимит Steam — остальных ботов берёт следующий хаб
+        if (!isFriend(id) && (limited || invites >= perHub)) continue;
+        todo.splice(todo.indexOf(id), 1);
+        const meta = CARD_BOTS.find((b) => b[0] === id) || [id, id, 0, 0], row = { bot: id, name: meta[1], buy: meta[3], at: Date.now(), reply: [], error: '', hub: maskLogin(acc.login) };
         try {
           if (!isFriend(id)) {
+            if (invites) await farm.sleep(20000);
+            invites++;
             try { await u.addFriend(id); } catch (e) { if (!/DuplicateName|already/i.test(String(e.message))) row.error = 'заявка: ' + farm.eres(e); }
             for (let i = 0; i < 12 && !isFriend(id); i++) await farm.sleep(2000);
+            if (/RateLimit/i.test(row.error)) { limited = true; todo.push(id); continue; }
             if (!isFriend(id)) throw new Error(row.error || 'не принял заявку в друзья');
             row.error = '';
           }
@@ -2379,6 +2391,9 @@ function startSurvey({ hub, bots = [], top = 15, commands = ['!sellcheck'] }) {
         fresh.push(row); survey.rows = [...fresh, ...survey.rows.filter((r) => !fresh.some((f) => f.bot === r.bot))].slice(0, 120); survey.done = fresh.length; writeJson(SURVEY_FILE, { at: Date.now(), rows: survey.rows });
         await farm.sleep(2500);
       }
+     }
+     for (const id of todo) { const meta = CARD_BOTS.find((b) => b[0] === id) || [id, id, 0, 0]; fresh.push({ bot: id, name: meta[1], buy: meta[3], at: Date.now(), reply: [], error: 'RateLimit: хабов не хватило, в следующий опрос' }); }
+     survey.rows = [...fresh, ...survey.rows.filter((r) => !fresh.some((f) => f.bot === r.bot))].slice(0, 120); writeJson(SURVEY_FILE, { at: Date.now(), rows: survey.rows });
     } catch (e) { survey.note = String(e.message || e).slice(0, 160); }
     finally { if (s) sessClose(s); survey.running = false; survey.at = Date.now(); log(`Опрос ботов: спрошено ${fresh.length}, готовы взять ${fresh.filter((r) => r.keys > 0 || (r.reply.length && !r.no)).length}`); }
   })();
@@ -2396,6 +2411,11 @@ ${rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${r.buy ? nf(r.buy
 const EXIT_FILE = path.join(DATA, 'exit.json');
 let exitState = readJson(EXIT_FILE, { hub: '', info: null, rates: {}, keyOut: 134, ticketIn: 64 });      // хаб, что на нём лежит, последние курсы ботов, цена ключа и билета у скупщика
 const saveExit = () => writeJson(EXIT_FILE, exitState);
+/** все хабы: главный (на нём продавец) и дополнительные — чтобы заявки ботам и обмены не шли с одного аккаунта */
+const hubList = () => [...new Set([exitState.hub, ...(exitState.hubs || [])].filter((l) => l && accounts.some((a) => a.login === l)))];
+const isHub = (login) => hubList().includes(login);
+/** на какой хаб слать карточки набора: одна игра всегда на один хаб, чтобы наборы не дробились */
+const hubFor = (appids) => { const hs = hubList().map((l) => accounts.find((a) => a.login === l)).filter((a) => a && a.tradeUrl); if (!hs.length) return null; const k = Math.min(...(appids || []).map(Number).filter(Boolean), 1e12); return hs[(k === 1e12 ? 0 : k) % hs.length]; };
 const LVLUP_BOTS = { '76561199377951147': 'lvlupbot mid', '76561198605167850': 'lvlupbot high', '76561198174138858': 'lvlupbot low' };
 let planCache = null, planAt = 0;
 const packsPlanCached = () => { if (!planCache || Date.now() - planAt > 10 * 60000) { planCache = packsPlan(); planAt = Date.now(); } return planCache; };
@@ -2410,6 +2430,7 @@ function exitBlock() {
 <p class="sub" style="margin:8px 0 0">Карточки собираются обменами на хаб, полные наборы сдаются ботам за ключи TF2, ключи уходят скупщику. Кошелёк аккаунта при этом не нужен, поэтому валюта не важна.</p>
 ${convBlock()}
 <div class="cards">${card(e.info ? nf(e.info.sets) : '—', e.info ? `полных наборов на хабе · карточек ${nf(e.info.tradable)} · ${when(e.info.at)}` : 'хаб ещё не читали')}${card(r ? nf(r.setsPerKey, 1) : '—', r ? `наборов за ключ у бота · ${r.gemsPerSet ? nf(r.gemsPerSet) + ' самоцветов за набор · ' : ''}${when(r.at)}` : 'курс бота не спрашивали')}${card(nf(e.keyOut) + ' ₽', `ключ у скупщика${key ? ` · в Steam ${nf(key, 2)} ₽` : ''}`)}${card(setOut ? nf(setOut, 1) + ' ₽' : '—', 'один набор настоящими деньгами')}</div>
+<p class="mut" style="margin:10px 0 0">Хабов: ${hubList().length}. ${hubList().map((l) => { const i = (e.hubInfo || {})[l] || (l === e.hub ? e.info : null) || {}; return `${esc(maskLogin(l))}${l === e.hub ? ' (главный)' : ''} — карточек ${nf(i.cards || 0)}, наборов ${nf(i.sets || 0)}`; }).join(' · ')}. Карточки одной игры всегда идут на один хаб; заявки ботам делятся между хабами.</p>
 <div class="form" style="margin-top:12px"><form style="margin:0" onsubmit="post('/api/hub/info',{login:'${esc(e.hub)}'});return false"><button ${e.hub ? '' : 'disabled'}>Перечитать хаб</button></form>
 <form style="margin:0" onsubmit="post('/api/bot/talk',{hub:'${esc(e.hub)}',bot:'76561199377951147',commands:['!prices']});return false"><button ${e.hub ? '' : 'disabled'}>Спросить курс у бота</button></form>
 <form style="margin:0" onsubmit="post('/api/bot/survey',{hub:'${esc(e.hub)}',top:15});return false"><button ${e.hub && !survey.running ? '' : 'disabled'}>Опросить 15 лучших ботов</button></form>
@@ -2437,7 +2458,14 @@ async function hubInfo(login, opts = {}) {
     const cards = (await ops.getCards(s, acc)).filter((c) => !c.foil), sets = ops.countSets(cards.filter((c) => c.tradable), NUK_SIZES);
     const pv = opts && opts.open ? await ops.openInventory(s, acc).catch((e) => ({ error: e.message })) : await ops.getPrivacy(s, acc).catch(() => null);
     const out = { login, privacy: pv, tradeUrl: acc.tradeUrl ? 'есть' : 'нет', cards: cards.length, tradable: cards.filter((c) => c.tradable).length, sets: sets.sets, byGame: sets.byGame, leftover: sets.leftover };
-    if (acc.tradeUrl) { exitState.hub = login; exitState.info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover }; saveExit(); }
+    if (acc.tradeUrl) {
+      const info = { at: Date.now(), cards: out.cards, tradable: out.tradable, sets: out.sets, leftover: out.leftover };
+      if (!exitState.hub) exitState.hub = login;
+      if (exitState.hub === login) exitState.info = info;
+      else if (opts.add) exitState.hubs = [...new Set([...(exitState.hubs || []), login])];
+      exitState.hubInfo = { ...(exitState.hubInfo || {}), [login]: info }; saveExit();
+    }
+    out.role = exitState.hub === login ? 'главный' : isHub(login) ? 'дополнительный' : 'не хаб';
     return out;
   } finally { sessClose(s); }
 }
@@ -2449,12 +2477,14 @@ const convCfg = () => { if (!exitState.conv) exitState.conv = { on: false, pendi
 const convOn = () => !!(convCfg().on && exitState.hub);
 /** хаб принимает входящие обмены — только от своих аккаунтов и только те, где от хаба ничего не уходит */
 async function hubAccept() {
-  const cv = convCfg(), acc = accounts.find((a) => a.login === exitState.hub);
-  if (!acc || sellerBusy) return { skipped: true };
+  const cv = convCfg(), hs = hubList().map((l) => accounts.find((a) => a.login === l)).filter(Boolean);
+  if (!hs.length || sellerBusy) return { skipped: true };
   sellerBusy = true;
   const out = { offers: 0, cards: 0, foreign: 0 };
-  let s = null;
+  let s = null, acc = hs[0];
   try {
+   for (const h of hs) {
+    acc = h; if (s) { sessClose(s); s = null; }
     s = await sessOpen(acc);
     if (s.refreshToken) acc.refreshToken = s.refreshToken;
     const own = new Set(accounts.map((a) => String(a.steamid || '')).filter(Boolean));
@@ -2463,9 +2493,10 @@ async function hubAccept() {
       try { await ops.acceptOffer(s, acc, o.id, o.partner64); out.offers++; out.cards += o.receive.length; } catch (e) { out.note = String(e.message || e).slice(0, 100); }
       await farm.sleep(800);
     }
+   }
   } catch (e) { out.note = String(e.message || e).slice(0, 120); }
   finally { if (s) sessClose(s); sellerBusy = false; cv.lastAccept = Date.now(); if (!out.note) cv.pending = 0; cv.accepted += out.offers; cv.cards += out.cards; saveExit(); }
-  if (out.offers) { log(`Хаб ${acc.login}: принято обменов ${out.offers}, карточек ${out.cards}`); sellerCfg().last = 0; }      // новые карточки — продавцу круг вне очереди
+  if (out.offers) { log(`Хабы (${hs.length}): принято обменов ${out.offers}, карточек ${out.cards}`); sellerCfg().last = 0; }      // новые карточки — продавцу круг вне очереди
   else if (out.note) notify(`⚠️ Хаб не принял обмены: ${out.note}`);
   return out;
 }
@@ -3663,7 +3694,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/claim') out = startClaim({ licenses: (body.licenses || []).map(Number), play: Number(body.play) || 0, gc: !!body.gc, consume: !!body.consume, minutes: Number(body.minutes) || 2, limit: Number(body.limit) || 0, minRub: Number(body.minRub) || 0, conc: Number(body.conc) || 100, name: String(body.name || '') });
       else if (u.pathname === '/api/probe/urls') out = await urlProbe(Array.isArray(body.tests) ? body.tests : [], String(body.cur || 'RUB'));
       else if (u.pathname === '/api/packs/plan') out = packsPlan();
-      else if (u.pathname === '/api/bot/survey') out = startSurvey({ hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
+      else if (u.pathname === '/api/bot/survey') out = startSurvey({ hubs: Array.isArray(body.hubs) ? body.hubs.map(String) : body.allHubs ? hubList() : [], missed: !!body.missed, hub: String(body.hub || exitState.hub || ''), bots: Array.isArray(body.bots) ? body.bots : [], top: Number(body.top) || 15, commands: Array.isArray(body.commands) && body.commands.length ? body.commands.map(String) : ['!sellcheck'] });
       else if (u.pathname === '/api/bot/survey/get') out = { running: survey.running, done: survey.done || 0, total: survey.total || 0, note: survey.note || '', rows: (survey.rows || []).map((r) => ({ name: r.name, bot: r.bot, buy: r.buy, no: !!r.no, keys: r.keys || 0, sets: r.sets || 0, error: r.error, reply: r.reply })) };
       else if (u.pathname === '/api/exit/set') { if (body.keyOut > 0) exitState.keyOut = Number(body.keyOut); if (body.ticketIn > 0) exitState.ticketIn = Number(body.ticketIn); if (body.hub && accounts.some((a) => a.login === body.hub)) exitState.hub = String(body.hub); saveExit(); }
       else if (u.pathname === '/api/seller/set') { const st = sellerCfg(); if (typeof body.on === 'boolean') st.on = body.on; if (body.everyMin >= 3) st.everyMin = Math.min(240, Number(body.everyMin)); if (body.minRub > 0) st.minRub = Number(body.minRub); if (body.undercutRub >= 0) st.undercutRub = Number(body.undercutRub); if (Array.isArray(body.appids)) st.appids = body.appids.map(Number).filter(Boolean); if (typeof body.keepSets === 'boolean') st.keepSets = body.keepSets; if (body.resume) st.pauseUntil = 0; saveExit(); out = { ...st }; }
@@ -3681,7 +3712,7 @@ const server = http.createServer(async (req, res) => {
       else if (u.pathname === '/api/hub/lots') { const a0 = accounts.find((a) => a.login === String(body.login || '')); if (!a0) out = { error: 'нет такого аккаунта' }; else { const s0 = await sessOpen(a0); try { const l = await ops.myListings(s0, a0); out = { lots: l.length, active: l.filter((x) => x.active).length, sum: r2(l.reduce((n, x) => n + x.price, 0) / 100), balance: s0.user.wallet ? s0.user.wallet.balance : null }; } finally { sessClose(s0); } } }
       else if (u.pathname === '/api/hub/market') out = await hubMarket(String(body.login || ''));
       else if (u.pathname === '/api/hub/buy') out = await hubBuy(String(body.login || ''), Number(body.appid) || 753, String(body.hash || ''), Number(body.maxRub) || 0, Number(body.qty) || 1);
-      else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open });
+      else if (u.pathname === '/api/hub/info') out = await hubInfo(String(body.login || ''), { open: !!body.open, add: !!body.add });
       else if (u.pathname === '/api/hub/collect') out = await hubCollect(String(body.login || ''), (body.appids || []).map(Number), (body.logins || []).map(String), Number(body.limit) || 0, (body.subs || []).map(Number));
       else if (u.pathname === '/api/bot/talk') out = await botTalk({ hub: String(body.hub || ''), bot: String(body.bot || ''), commands: Array.isArray(body.commands) ? body.commands.map(String) : ['!sellcheck'], sell: !!body.sell, keys: Number(body.keys) || 0, maxSetsPerKey: Number(body.maxSetsPerKey) || 0, gemsPerSet: Number(body.gemsPerSet) || 0, minGems: Number(body.minGems) || 0, maxCards: Number(body.maxCards) || 0, waitSec: Number(body.waitSec) || 90 });
       else if (u.pathname === '/api/probe/net') out = await cookieProbe(String(body.login || ''));
