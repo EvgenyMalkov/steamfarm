@@ -2531,6 +2531,7 @@ function hbBlock() {
   const st = HB.state;
   return `<h4 style="margin:16px 0 6px">Браузер хаба ${st.ready ? badge('вошёл хаб — лоты выставляются через него', 'ok') : st.open ? badge(st.steamid ? 'вошёл другой аккаунт' : 'открыт, вход не выполнен', 'warn') : badge('закрыт', 'warn')}</h4>
 <p class="mut" style="margin:0 0 8px">Steam принимает выставление лотов из браузера и отклоняет от программы. Открой окно, войди в нём в аккаунт хаба сам (логин, пароль, код) — один раз; дальше продавец выставляет лоты через это окно. Окно можно свернуть, закрывать нельзя.</p>
+${!st.ready && exitState.hub ? (() => { const a = accounts.find((x) => x.login === exitState.hub); let code = ''; try { code = a && a.shared_secret ? SteamTotp.generateAuthCode(a.shared_secret) : ''; } catch { /* */ } return `<p style="margin:0 0 8px">Логин хаба: <b>${esc(exitState.hub)}</b> · код Steam Guard сейчас: <b>${esc(code || '—')}</b> <span class="mut">(живёт 30 секунд, обнови страницу за свежим; пароль — в твоём файле аккаунтов)</span></p>`; })() : ''}
 <div class="form"><form style="margin:0" onsubmit="post('/api/hub/browser/open');return false"><button>Открыть браузер хаба</button></form><form style="margin:0" onsubmit="post('/api/hub/browser/state');return false"><button>Проверить вход</button></form></div>`;
 }
 // ---------- умный продавец: держит лоты хаба первыми в очереди ----------
