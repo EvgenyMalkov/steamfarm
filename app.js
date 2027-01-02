@@ -2601,7 +2601,7 @@ async function hubProbe(login, url, find = [], opt = {}) {
   if (!/^https:\/\/(steamcommunity\.com|store\.steampowered\.com|api\.steampowered\.com)\//.test(url)) return { error: 'только адреса Steam' };
   const s = await farm.login(acc, hubOpts());
   try {
-    const via = opt.proxyOf ? (accounts.find((a) => a.login === opt.proxyOf) || acc).proxy : acc.proxy;      // проба тем же аккаунтом, но через адрес другого своего аккаунта: так видно, режет Steam аккаунт или адрес
+    const via = opt.direct ? '' : opt.proxyOf ? (accounts.find((a) => a.login === opt.proxyOf) || acc).proxy : acc.proxy;      // direct — с домашнего адреса, без прокси      // проба тем же аккаунтом, но через адрес другого своего аккаунта: так видно, режет Steam аккаунт или адрес
     const r = await farm.httpRequest(url, { cookie: s.cookie, proxy: via, timeout: 30000, tries: 1, headers: opt.headers || {}, ...(opt.form ? { form: { sessionid: (/sessionid=([^;]+)/.exec(s.cookie) || [])[1], ...opt.form } } : {}) });
     const body = String(r.body || ''), out = { status: r.status, bytes: body.length, found: {} };
     for (const f of find.slice(0, 8)) {
